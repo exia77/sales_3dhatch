@@ -161,7 +161,7 @@ function chart(days) {
 // Everything the three tabs need, worked out from the sales list and the items.
 async function loadAnalytics() {
   const { days, prevFrom, prevTo, prevName } = dashboardDates();
-  const [rows] = await Promise.all([api('GET', `/api/sales?from=${prevFrom}`), loadProducts()]);
+  const [rows, orders] = await Promise.all([api('GET', `/api/sales?from=${prevFrom}`), api('GET', '/api/orders'), loadProducts()]);
   state.sales = rows; // lets the View buttons open a receipt
   const counted = rows.filter((s) => !s.voided_at);
   const sales = counted.filter((s) => s.day >= days[0]);
@@ -182,7 +182,7 @@ async function loadAnalytics() {
     }
   }
   return {
-    days, prevName, sales, items,
+    days, prevName, sales, items, orders,
     perDay: [...perDay.values()],
     before: counted.filter((s) => s.day <= prevTo),
     today: counted.filter((s) => s.day === dayKey(new Date())),
@@ -222,7 +222,7 @@ function bars(rows, empty) {
     <span class="track" aria-hidden="true">${value > 0 && html`<i style="width:${(value / peak) * 100}%"></i>`}</span></li>`)}</ul>`;
 }
 
-function overviewTab({ sales, before, today, items, active, perDay, period, prevName }) {
+function overviewTab({ sales, before, today, items, orders, active, perDay, period, prevName }) {
   const now = measures(sales);
   const low = active.filter(isLow).sort((a, b) => a.stock - b.stock);
   const best = [...items.values()].sort((a, b) => b.qty - a.qty).slice(0, 5);
@@ -245,7 +245,12 @@ function overviewTab({ sales, before, today, items, active, perDay, period, prev
         ? html`<ul class="list">${best.map((b) => html`<li><span>${b.product.name}</span><span class="num">${b.qty.toLocaleString('en-PH')} sold</span></li>`)}</ul>`
         : hint('Your most sold items will show here.'))}
     </div>
-    <div class="below">${card(`Latest sales, ${period}`, sales.length ? html`<ul class="list">${sales.slice(0, 5).map((s) => html`<li>
+    <div class="cols">${card('Open orders, next due', orders.length ? html`<ul class="list">${orders.slice(0, 5).map((o) => html`<li>
+        <span>${o.customer}: ${itemList(o.items)}<br>${dueTag(o)} <span class="muted small">${STATUS[o.status]}</span></span>
+        <button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></li>`)}</ul>
+        ${orders.length > 5 && html`<p class="muted small">And ${orders.length - 5} more in <a href="#orders">Orders</a>.</p>`}`
+      : hint('Orders you are working on will show here.'))}
+    ${card(`Latest sales, ${period}`, sales.length ? html`<ul class="list">${sales.slice(0, 5).map((s) => html`<li>
         <span>${s.items.map((i) => `${i.qty} × ${i.name}`).join(', ')}<br><span class="muted small">${saleNo(s.id)}, ${when(s.created_at)}</span></span>
         <span class="row end"><b class="num">${cash(s.total)}</b><button data-act="view-sale" data-id="${s.id}" aria-label="View sale ${saleNo(s.id)}">View</button></span></li>`)}</ul>`
       : hint('Sales you record will show here.'))}</div>`;
@@ -522,6 +527,248 @@ function showReceipt(sale, title) {
     </div>`);
 }
 
+/* ---------- Orders ---------- */
+
+const STATUS = { new: 'New', printing: 'Printing', ready: 'Ready', done: 'Completed', cancelled: 'Cancelled' };
+const NEXT = { new: ['printing', 'Start printing'], printing: ['ready', 'Mark ready'] };
+const orderFilter = { view: 'open', q: '' };
+
+const itemList = (items) => items.map((i) => `${i.qty} × ${i.name}`).join(', ');
+
+function dueTag(order) {
+  if (!order.due) return html`<span class="muted small">No due date</span>`;
+  const days = Math.round((dayDate(order.due) - dayDate(dayKey(new Date()))) / 864e5);
+  const label = dayLabel(order.due);
+  if (!['new', 'printing', 'ready'].includes(order.status)) return html`<span class="muted small">Due ${label}</span>`;
+  if (days < 0) return html`<span class="tag low">Overdue, ${label}</span>`;
+  if (days <= 2) return html`<span class="tag">${['Due today', 'Due tomorrow', `Due ${label}`][days]}</span>`;
+  return html`<span class="muted small">Due ${label}</span>`;
+}
+
+function balanceText(order) {
+  const left = order.total - order.paid;
+  if (!order.paid) return 'Not paid yet';
+  return left > 0 ? `${cash(left)} left to pay` : 'Paid in full';
+}
+
+async function ordersView() {
+  await loadProducts();
+  return {
+    content: html`
+      <div class="head"><h1>Orders</h1><button class="primary" data-act="new-order">New order</button></div>
+      <div class="filters">
+        <label>Show<select id="view">${[['open', 'Open orders'], ['done', 'Completed'], ['cancelled', 'Cancelled']]
+          .map(([v, l]) => html`<option value="${v}" ${orderFilter.view === v && html`selected`}>${l}</option>`)}</select></label>
+        <label class="grow">Search<input type="search" id="q" value="${orderFilter.q}" placeholder="Customer, item, order or tracking number" autocomplete="off"></label>
+      </div>
+      <div id="orders"></div>`,
+    async mount() {
+      let request = 0;
+      const load = async () => {
+        const mine = ++request;
+        const rows = await api('GET', `/api/orders?${new URLSearchParams(orderFilter)}`);
+        if (mine !== request || !$('#orders')) return; // a newer search has started
+        put($('#orders'), orderFilter.view === 'open' ? board(rows) : closedOrders(rows));
+      };
+      const reload = () => load().catch((err) => toast(err.message));
+      $('#view').addEventListener('change', (e) => { orderFilter.view = e.target.value; reload(); });
+      let timer;
+      $('#q').addEventListener('input', (e) => { orderFilter.q = e.target.value; clearTimeout(timer); timer = setTimeout(reload, 200); });
+      await load();
+    },
+  };
+}
+
+function board(rows) {
+  if (!rows.length && !orderFilter.q) {
+    return html`<div class="card empty"><img src="/mark.png" alt=""><h2>No open orders</h2>
+      <p>Add an order when a customer asks for something, then follow it from printing to pickup.</p></div>`;
+  }
+  if (!rows.length) return html`<div class="card empty">No open orders match your search.</div>`;
+  return html`<div class="board">${['new', 'printing', 'ready'].map((status) => {
+    const list = rows.filter((o) => o.status === status);
+    return html`<section class="lane"><h2>${STATUS[status]} <span class="muted">${list.length}</span></h2>
+      ${list.length ? list.map((o) => html`<article class="card order">
+        <div class="order-top"><b>${o.customer}</b><span class="muted small">${saleNo(o.id)}</span></div>
+        <p>${itemList(o.items)}</p>
+        <div>${dueTag(o)}</div>
+        <div class="order-top"><b class="num">${cash(o.total)}</b><span class="muted small">${balanceText(o)}</span></div>
+        <div class="row"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button>
+          ${NEXT[status]
+            ? html`<button class="primary" data-act="order-status" data-id="${o.id}" data-status="${NEXT[status][0]}" aria-label="${NEXT[status][1]}, order ${saleNo(o.id)}">${NEXT[status][1]}</button>`
+            : html`<button class="primary" data-act="complete-order" data-id="${o.id}" aria-label="Complete order ${saleNo(o.id)}">Complete</button>`}</div>
+      </article>`) : html`<p class="muted small lane-empty">Nothing here.</p>`}</section>`;
+  })}</div>`;
+}
+
+function closedOrders(rows) {
+  return html`<div class="table">${rows.length ? html`<table class="stack">
+    <thead><tr><th>Order</th><th>Ordered</th><th>Items</th><th>Customer</th><th class="num">Total</th><th><span hidden>Actions</span></th></tr></thead>
+    <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${when(o.created_at)}</td><td class="name">${itemList(o.items)}</td>
+      <td>${o.customer}</td><td class="num amount">${cash(o.total)}</td>
+      <td class="actions"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></td></tr>`)}</tbody></table>`
+    : html`<p class="empty">${orderFilter.q ? 'No orders match your search.' : `No ${STATUS[orderFilter.view].toLowerCase()} orders yet.`}</p>`}</div>`;
+}
+
+async function orderDetails(id) {
+  const o = await api('GET', `/api/orders/${id}`);
+  const open = ['new', 'printing', 'ready'].includes(o.status);
+  const row = (label, value) => value && html`<div><span class="muted">${label}</span><span>${value}</span></div>`;
+  openDialog(html`<div class="form">
+    <div><h2 style="margin:0">Order ${saleNo(o.id)}</h2><p class="muted small">Added ${when(o.created_at)}</p></div>
+    ${open ? html`<label>Status<select id="order-status">${['new', 'printing', 'ready'].map((s) => html`<option value="${s}" ${s === o.status && html`selected`}>${STATUS[s]}</option>`)}</select></label>`
+      : html`<p><span class="tag ${o.status === 'done' ? 'ok' : 'low'}">${STATUS[o.status]}</span></p>`}
+    <div class="scroll-x"><table class="lines"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Total</th></tr></thead>
+      <tbody>${o.items.map((i) => html`<tr><td>${i.name}<br><span class="muted small">${!i.product_id ? 'Custom item' : i.from_stock ? 'From stock' : 'Print to order'}</span></td>
+        <td class="num">${i.qty}</td><td class="num">${cash(i.price)}</td><td class="num">${cash(i.qty * i.price)}</td></tr>`)}</tbody></table></div>
+    <div class="sum">
+      ${row('Discount', o.discount > 0 && `−${cash(o.discount)}`)}
+      <div class="total"><span>Total</span><span>${cash(o.total)}</span></div>
+      ${o.status !== 'done' && row('Paid so far', `${cash(o.paid)}${open ? `. ${balanceText(o)}` : ''}`)}
+    </div>
+    <div class="sum">${row('Customer', o.customer)}${row('Contact', o.contact)}${row('Due', o.due && dayLabel(o.due, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }))}${row('Delivery', o.delivery)}${row('Note', o.note)}</div>
+    <details style="margin:0"><summary>History</summary><ul class="list">${o.events.map((e) => html`<li><span>${e.event}</span><span class="muted small">${when(e.created_at)}</span></li>`)}</ul></details>
+    ${errorBox}
+    <div class="foot">
+      ${open && html`<button class="danger left" data-act="cancel-order" data-id="${o.id}">Cancel order</button>`}
+      ${o.status === 'cancelled' && html`<button class="left" data-act="order-status" data-id="${o.id}" data-status="new">Reopen</button>`}
+      ${o.sale_id && html`<button class="left" data-act="order-receipt" data-id="${o.sale_id}">Receipt</button>`}
+      ${open && html`<button data-act="edit-order" data-id="${o.id}">Edit</button><button class="primary" data-act="complete-order" data-id="${o.id}">Complete</button>`}
+      <button data-close>Close</button>
+    </div></div>`);
+  $('#order-status')?.addEventListener('change', async (e) => {
+    const select = e.target;
+    select.disabled = true;
+    try {
+      await api('POST', `/api/orders/${o.id}/status`, { status: select.value });
+      await render();
+      await orderDetails(o.id);
+      $('#order-status')?.focus();
+    } catch (err) { select.value = o.status; select.disabled = false; toast(err.message); }
+  });
+}
+
+async function orderDialog(id) {
+  const [o] = await Promise.all([id ? api('GET', `/api/orders/${id}`) : null, loadProducts()]);
+  const sellable = state.products.filter((p) => !p.archived && p.for_sale);
+  const v = o ?? { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [] };
+  const ref = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const lines = v.items.map((i) => ({ ...i, price: fromCents(i.price), cost: fromCents(i.cost) }));
+
+  openDialog(html`<form class="form" id="order-form" novalidate>
+    <h2 style="margin:0">${o ? `Edit order ${saleNo(o.id)}` : 'New order'}</h2>
+    <div class="two">
+      <label>Customer<input name="customer" value="${v.customer}" required maxlength="120" autocomplete="off" autofocus></label>
+      <label><span>Contact <span class="muted">(optional)</span></span><input name="contact" value="${v.contact}" maxlength="120" placeholder="Phone or Facebook" autocomplete="off"></label>
+    </div>
+    <div id="order-lines" class="order-lines"></div>
+    <div class="row">
+      <select id="add-item" class="auto" aria-label="Add a product"><option value="">Add a product…</option>${sellable.map((p) => html`<option value="${p.id}">${p.name} (${cash(p.price)}, ${p.stock} in stock)</option>`)}</select>
+      <button type="button" id="add-custom">Add custom item</button>
+    </div>
+    <div class="two">
+      <label><span>Due date <span class="muted">(optional)</span></span><input name="due" type="date" value="${v.due}"></label>
+      <label><span>Delivery <span class="muted">(optional)</span></span><input name="delivery" value="${v.delivery}" maxlength="200" placeholder="Pickup, or courier and tracking no." autocomplete="off"></label>
+    </div>
+    <div class="two">
+      <label>Discount<input name="discount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${v.discount ? fromCents(v.discount) : ''}"></label>
+      <label>Paid so far<input name="paid" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${v.paid ? fromCents(v.paid) : ''}"></label>
+    </div>
+    <label><span>Note <span class="muted">(optional)</span></span><textarea name="note" maxlength="1000" rows="2" placeholder="Colour, size or other requests">${v.note}</textarea></label>
+    <div class="sum" id="order-sum"></div>
+    ${errorBox}
+    <div class="foot"><button type="button" data-close>Cancel</button><button class="primary" type="submit">${o ? 'Save changes' : 'Add order'}</button></div>
+  </form>`);
+  const form = $('#order-form');
+  const f = form.elements;
+  const box = $('#order-lines');
+
+  const drawSum = () => {
+    const total = lines.reduce((sum, l) => sum + toCents(l.price) * (Number(l.qty) || 0), 0) - toCents(f.discount.value);
+    const left = total - toCents(f.paid.value);
+    put($('#order-sum'), html`<div class="total"><span>Total</span><span>${cash(Math.max(0, total))}</span></div>
+      <div><span class="muted">Left to pay</span><span>${cash(Math.max(0, left))}</span></div>`);
+  };
+  const drawLines = () => {
+    put(box, lines.length ? lines.map((l, i) => html`<div class="order-line">
+      ${l.product_id ? html`<b class="wide">${l.name}</b>` : html`<label class="wide">Custom item<input data-line="${i}" data-field="name" value="${l.name}" maxlength="200" autocomplete="off"></label>`}
+      <label>Qty<input type="number" min="1" step="1" inputmode="numeric" data-line="${i}" data-field="qty" value="${l.qty}"></label>
+      <label>Price each<input type="number" min="0" step="0.01" inputmode="decimal" data-line="${i}" data-field="price" value="${l.price}"></label>
+      ${l.product_id
+        ? html`<label>Source<select data-line="${i}" data-field="from_stock"><option value="1" ${l.from_stock ? html`selected` : ''}>From stock</option><option value="" ${l.from_stock ? '' : html`selected`}>Print to order</option></select></label>`
+        : html`<label>Cost to make<input type="number" min="0" step="0.01" inputmode="decimal" data-line="${i}" data-field="cost" value="${l.cost}"></label>`}
+      <button type="button" class="link" data-remove="${i}" aria-label="Remove ${l.name || 'custom item'}">Remove</button></div>`)
+      : html`<p class="muted">Add what the customer wants.</p>`);
+    drawSum();
+  };
+  const update = (e) => {
+    const { line: index, field } = e.target.dataset;
+    if (index === undefined) return drawSum();
+    lines[index][field] = field === 'from_stock' ? Boolean(e.target.value) : e.target.value;
+    drawSum();
+  };
+  form.addEventListener('input', update);
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-remove]');
+    if (b) { lines.splice(Number(b.dataset.remove), 1); drawLines(); $('#add-item').focus(); }
+  });
+  $('#add-item').addEventListener('change', (e) => {
+    const p = findProduct(Number(e.target.value));
+    e.target.value = '';
+    if (!p) return;
+    lines.push({ product_id: p.id, name: p.name, qty: 1, price: fromCents(p.price), cost: '', from_stock: p.stock > 0 });
+    drawLines();
+    $(`[data-line="${lines.length - 1}"][data-field=qty]`).select();
+  });
+  $('#add-custom').addEventListener('click', () => {
+    lines.push({ product_id: null, name: '', qty: 1, price: '', cost: '' });
+    drawLines();
+    $(`[data-line="${lines.length - 1}"][data-field=name]`).focus();
+  });
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, $('[type=submit]', form), async () => {
+      const body = {
+        ref, customer: f.customer.value, contact: f.contact.value, due: f.due.value, delivery: f.delivery.value, note: f.note.value,
+        discount: toCents(f.discount.value), paid: toCents(f.paid.value),
+        items: lines.map((l) => ({ product_id: l.product_id, name: l.name, qty: Number(l.qty), price: toCents(l.price), cost: toCents(l.cost), from_stock: Boolean(l.from_stock) })),
+      };
+      if (o) await api('PUT', `/api/orders/${o.id}`, body); else await api('POST', '/api/orders', body);
+      dialog.close();
+      if (!o) Object.assign(orderFilter, { view: 'open', q: '' });
+      await render();
+      toast(o ? 'Changes saved' : 'Order added');
+    });
+  });
+  drawLines();
+}
+
+async function completeOrderDialog(id) {
+  const o = await api('GET', `/api/orders/${id}`);
+  const left = o.total - o.paid;
+  openDialog(html`<form class="form" id="complete-form">
+    <div><h2 style="margin:0">Complete order ${saleNo(o.id)}?</h2><p class="muted">${o.customer}: ${itemList(o.items)}</p></div>
+    <div class="sum">
+      <div><span>Order total</span><span>${cash(o.total)}</span></div>
+      ${o.paid > 0 && html`<div><span>Already paid</span><span>−${cash(o.paid)}</span></div>`}
+      <div class="total"><span>Collect now</span><span>${cash(left)}</span></div>
+    </div>
+    <label>Payment<select name="payment">${methods().map((m) => html`<option>${m}</option>`)}</select></label>
+    <p class="muted small">This records a sale of ${cash(o.total)} today and updates your stock.</p>
+    ${errorBox}
+    <div class="foot"><button type="button" data-close>Cancel</button><button class="primary" type="submit" autofocus>Complete order</button></div></form>`);
+  const form = $('#complete-form');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, $('[type=submit]', form), async () => {
+      const done = await api('POST', `/api/orders/${o.id}/complete`, { payment: form.elements.payment.value, expected_total: o.total });
+      const sale = await api('GET', `/api/sales?q=${done.sale_id}`).then((rows) => rows.find((s) => s.id === done.sale_id));
+      await render();
+      showReceipt(sale, 'Order complete');
+    });
+  });
+}
+
 /* ---------- Inventory ---------- */
 
 const inventoryFilter = { q: '', show: 'all' };
@@ -532,7 +779,7 @@ async function inventoryView() {
   const head = html`<div class="head"><h1>Inventory</h1><div class="row">
     ${active.length > 0 && html`<a class="btn" href="/export/inventory.csv">Export CSV</a>`}
     <button class="primary" data-act="new-product">Add item</button></div></div>`;
-  if (!state.products.length) {
+  if (!state.products.some((p) => !p.custom)) {
     return { content: html`${head}<div class="card empty"><img src="/mark.png" alt=""><h2>No items yet</h2><p>Add the prints you sell, and supplies like filament and packaging.</p></div>` };
   }
   return {
@@ -547,7 +794,7 @@ async function inventoryView() {
       const draw = () => {
         const { show } = inventoryFilter;
         const q = inventoryFilter.q.trim().toLowerCase();
-        const rows = state.products.filter((p) => (show === 'archived' ? p.archived : !p.archived)
+        const rows = state.products.filter((p) => !p.custom && (show === 'archived' ? p.archived : !p.archived)
           && (show !== 'low' || isLow(p)) && (show !== 'sale' || p.for_sale) && (show !== 'supply' || !p.for_sale)
           && `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q));
         put($('#items'), rows.length ? html`<table class="stack">
@@ -946,7 +1193,7 @@ async function start() {
 
 function confirmDialog({ title, body, yes, action }) {
   openDialog(html`<div class="form"><h2 style="margin:0">${title}</h2><p>${body}</p>${errorBox}
-    <div class="foot"><button data-close autofocus>Cancel</button><button class="danger" data-yes>${yes}</button></div></div>`);
+    <div class="foot"><button data-close autofocus>Go back</button><button class="danger" data-yes>${yes}</button></div></div>`);
   $('[data-yes]', dialog).addEventListener('click', (e) => submit(dialog, e.target, action));
 }
 
@@ -955,6 +1202,25 @@ const actions = {
   'edit-product': (id) => productDialog(findProduct(id)),
   stock: (id) => stockDialog(findProduct(id)),
   print: () => window.print(),
+  'new-order': () => orderDialog(),
+  'edit-order': (id) => orderDialog(id),
+  'view-order': (id) => orderDetails(id),
+  'complete-order': (id) => completeOrderDialog(id),
+  'order-receipt': async (id) => showReceipt((await api('GET', `/api/sales?q=${id}`)).find((s) => s.id === id)),
+  'order-status': async (id, button) => {
+    button.disabled = true;
+    try {
+      const o = await api('POST', `/api/orders/${id}/status`, { status: button.dataset.status });
+      if (dialog.open) dialog.close();
+      await render();
+      toast(`Order ${saleNo(id)} is now ${STATUS[o.status].toLowerCase()}`);
+    } finally { button.disabled = false; }
+  },
+  'cancel-order': (id) => confirmDialog({
+    title: `Cancel order ${saleNo(id)}?`, yes: 'Cancel order',
+    body: 'It moves to your cancelled orders, where you can reopen it. If the customer already paid something, remember to return it.',
+    action: async () => { await api('POST', `/api/orders/${id}/status`, { status: 'cancelled' }); dialog.close(); await render(); toast('Order cancelled'); },
+  }),
   restart: () => start(),
   'two-step': () => {
     openDialog(html`<div data-two-step></div>`);
@@ -1008,7 +1274,7 @@ document.addEventListener('click', async (e) => {
   try { await actions[el.dataset.act](Number(el.dataset.id), el); } catch (err) { toast(err.message); }
 });
 
-const views = { dashboard: dashboardView, sell: sellView, inventory: inventoryView, sales: salesView, settings: settingsView };
+const views = { dashboard: dashboardView, sell: sellView, orders: ordersView, inventory: inventoryView, sales: salesView, settings: settingsView };
 let renderId = 0;
 async function render() {
   const mine = ++renderId;

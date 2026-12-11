@@ -2,6 +2,7 @@
 // Sign-in: one owner account, scrypt password hashes, two-step codes, and sessions kept in the database.
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
+const { addColumns } = require('./db');
 const { AppError } = require('./errors');
 
 const scrypt = promisify(crypto.scrypt);
@@ -108,22 +109,11 @@ async function createAuth(db, { now = () => new Date() } = {}) {
   await db.script(SCHEMA);
   const time = () => now().getTime();
 
-  // Databases made by earlier versions do not have these columns yet.
-  async function addColumns(table, columns) {
-    const have = new Set((await db.all(`SELECT name FROM pragma_table_info('${table}')`)).map((c) => c.name));
-    const missing = Object.entries(columns).filter(([name]) => !have.has(name));
-    for (const [name, type] of missing) {
-      await db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`).catch((err) => {
-        if (!/duplicate column/i.test(err.message)) throw err; // another copy of the app added it first
-      });
-    }
-    return missing.length > 0;
-  }
-  await addColumns('users', {
+  await addColumns(db, 'users', {
     totp: 'TEXT', totp_step: 'INTEGER NOT NULL DEFAULT 0', recovery: "TEXT NOT NULL DEFAULT '[]'",
     pending: 'TEXT', pending_expires: 'INTEGER NOT NULL DEFAULT 0',
   });
-  if (await addColumns('sessions', { created: 'INTEGER NOT NULL DEFAULT 0' })) {
+  if (await addColumns(db, 'sessions', { created: 'INTEGER NOT NULL DEFAULT 0' })) {
     await db.run('UPDATE sessions SET created = ? WHERE created = 0', time());
   }
 

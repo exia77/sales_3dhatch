@@ -206,6 +206,12 @@ function createHandler(store, { lan = false, publicUrl = null, setupCode = '', p
     ['GET', /^\/api\/sales$/, (_, __, query) => store.sales(query)],
     ['POST', /^\/api\/sales$/, (_, body) => store.createSale(body)],
     ['POST', /^\/api\/sales\/(\d+)\/void$/, ([id]) => store.voidSale(id)],
+    ['GET', /^\/api\/orders$/, (_, __, query) => store.orders(query)],
+    ['POST', /^\/api\/orders$/, (_, body) => store.createOrder(body)],
+    ['GET', /^\/api\/orders\/(\d+)$/, ([id]) => store.order(id)],
+    ['PUT', /^\/api\/orders\/(\d+)$/, ([id], body) => store.updateOrder(id, body)],
+    ['POST', /^\/api\/orders\/(\d+)\/status$/, ([id], body) => store.setOrderStatus(id, body)],
+    ['POST', /^\/api\/orders\/(\d+)\/complete$/, ([id], body) => store.completeOrder(id, body)],
     ['GET', /^\/api\/settings$/, () => store.settings()],
     ['PUT', /^\/api\/settings$/, (_, body) => store.saveSettings(body)],
   ];

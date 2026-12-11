@@ -1,7 +1,7 @@
 'use strict';
 // All the rules for items, stock and sales live here.
 // Money is stored as whole centavos/cents so totals never pick up rounding errors.
-const { openFile } = require('./db');
+const { openFile, addColumns } = require('./db');
 const { createAuth } = require('./auth');
 const { AppError } = require('./errors');
 
@@ -102,13 +102,56 @@ const SCHEMA = `
       sale_id INTEGER REFERENCES sales(id)
     );
     CREATE INDEX IF NOT EXISTS movements_product ON movements (product_id);
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref TEXT UNIQUE,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new',
+      customer TEXT NOT NULL,
+      contact TEXT NOT NULL DEFAULT '',
+      due TEXT NOT NULL DEFAULT '',
+      delivery TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      discount INTEGER NOT NULL DEFAULT 0,
+      paid INTEGER NOT NULL DEFAULT 0,
+      total INTEGER NOT NULL,
+      sale_id INTEGER REFERENCES sales(id)
+    );
+    CREATE INDEX IF NOT EXISTS orders_status ON orders (status);
+    CREATE TABLE IF NOT EXISTS order_items (
+      id INTEGER PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id),
+      product_id INTEGER REFERENCES products(id),
+      name TEXT NOT NULL,
+      qty INTEGER NOT NULL CHECK (qty > 0),
+      price INTEGER NOT NULL,
+      cost INTEGER NOT NULL DEFAULT 0,
+      from_stock INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS order_items_order ON order_items (order_id);
+    CREATE TABLE IF NOT EXISTS order_events (
+      id INTEGER PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id),
+      created_at TEXT NOT NULL,
+      event TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS order_events_order ON order_events (order_id);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 // In an order that keeps every reference valid while copying.
-const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'movements'];
+const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'orders', 'order_items', 'order_events', 'movements'];
+
+const OPEN = ['new', 'printing', 'ready'];
+const EVENTS = { new: 'Moved to New', printing: 'Printing started', ready: 'Ready', cancelled: 'Cancelled' };
+
+async function prepare(db) {
+  await db.script(SCHEMA);
+  // Marks the one hidden product that one-off order items are sold under.
+  await addColumns(db, 'products', { custom: 'INTEGER NOT NULL DEFAULT 0' });
+}
 
 async function openStore(db, { now = () => new Date() } = {}) {
-  await db.script(SCHEMA);
+  await prepare(db);
   const auth = await createAuth(db, { now });
 
   async function tx(fn) {
@@ -124,7 +167,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
 
   async function product(q, id) {
     const row = await q.get('SELECT * FROM products WHERE id = ?', id);
-    if (!row) throw new AppError(404, 'That item no longer exists.');
+    if (!row || row.custom) throw new AppError(404, 'That item no longer exists.');
     return row;
   }
 
@@ -162,6 +205,98 @@ async function openStore(db, { now = () => new Date() } = {}) {
     return { ...row, items: await q.all('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id', id) };
   }
 
+  // Writes a sale whose lines were already checked. A printed line never was in stock, so it is added and then sold.
+  async function recordSale(q, { ref, customer, payment, note, discount, lines }) {
+    const subtotal = lines.reduce((sum, l) => sum + l.price * l.qty, 0);
+    const cost = lines.reduce((sum, l) => sum + l.cost * l.qty, 0);
+    const at = now();
+    const { id: saleId } = await q.run(
+      `INSERT INTO sales (ref, created_at, day, customer, payment, note, subtotal, discount, total, cost)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ref, at.toISOString(), localDay(at), customer, payment, note, subtotal, discount, subtotal - discount, cost,
+    );
+    for (const l of lines) {
+      await q.run('INSERT INTO sale_items (sale_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)',
+        saleId, l.product_id, l.name, l.qty, l.price, l.cost);
+      if (l.custom) continue;
+      if (l.printed) await move(q, l.product_id, l.qty, 'Printed for an order', { saleId });
+      await move(q, l.product_id, -l.qty, 'Sale', { saleId });
+    }
+    return saleId;
+  }
+
+  const logEvent = (q, orderId, event) =>
+    q.run('INSERT INTO order_events (order_id, created_at, event) VALUES (?, ?, ?)', orderId, now().toISOString(), event);
+
+  async function order(q, id) {
+    const row = await q.get('SELECT * FROM orders WHERE id = ?', id);
+    if (!row) throw new AppError(404, 'That order does not exist.');
+    return {
+      ...row,
+      items: await q.all('SELECT * FROM order_items WHERE order_id = ? ORDER BY id', id),
+      events: await q.all('SELECT * FROM order_events WHERE order_id = ? ORDER BY id', id),
+    };
+  }
+
+  // One-off items are sold under a single hidden product, so sales and reports need no special cases.
+  async function customProductId(q) {
+    const found = await q.get('SELECT id FROM products WHERE custom = 1');
+    return found?.id ?? (await q.run(
+      "INSERT INTO products (name, category, for_sale, archived, custom, created_at) VALUES ('Custom items', 'Custom', 0, 1, 1, ?)",
+      now().toISOString())).id;
+  }
+
+  function orderFields(input) {
+    if (!Array.isArray(input.items) || !input.items.length) throw new AppError(400, 'Add at least one item to the order.');
+    if (input.items.length > 100) throw new AppError(400, 'That is too many items for one order.');
+    const items = input.items.map((item) => {
+      const custom = item?.product_id == null;
+      return {
+        product_id: custom ? null : int(item.product_id, 'Item', { min: 1 }),
+        name: custom ? text(item?.name, 'Custom item name', { required: true }) : '',
+        qty: int(item.qty, 'Quantity', { min: 1 }),
+        price: money(item.price, 'Price'),
+        cost: custom ? money(item.cost ?? 0, 'Cost') : 0,
+        from_stock: !custom && item.from_stock ? 1 : 0,
+      };
+    });
+    const discount = money(input.discount ?? 0, 'Discount');
+    const total = items.reduce((sum, i) => sum + i.price * i.qty, 0) - discount;
+    if (total < 0) throw new AppError(400, 'The discount is larger than the order.');
+    const paid = money(input.paid ?? 0, 'Amount paid');
+    if (paid > total) throw new AppError(400, 'The amount paid is larger than the order total.');
+    return {
+      items,
+      fields: {
+        customer: text(input.customer, 'Customer', { required: true, max: 120 }),
+        contact: text(input.contact, 'Contact', { max: 120 }),
+        due: day(text(input.due, 'Due date'), 'Due date') ?? '',
+        delivery: text(input.delivery, 'Delivery'),
+        note: text(input.note, 'Note', { max: 1000 }),
+        discount, paid, total,
+      },
+    };
+  }
+
+  // known: products already on the order, which stay valid even if they were removed from the shop since.
+  async function saveOrderItems(q, orderId, items, known = new Set()) {
+    const ids = [...new Set(items.filter((i) => i.product_id).map((i) => i.product_id))];
+    const found = ids.length ? await q.all(`SELECT * FROM products WHERE id IN (${ids.map(() => '?').join(', ')})`, ...ids) : [];
+    const products = new Map(found.map((p) => [p.id, p]));
+    for (const i of items) {
+      const p = products.get(i.product_id);
+      if (i.product_id && !known.has(i.product_id) && (!p || p.archived || !p.for_sale)) {
+        throw new AppError(409, p && !p.custom ? `${p.name} is not for sale.` : 'That item no longer exists.');
+      }
+      await q.run('INSERT INTO order_items (order_id, product_id, name, qty, price, cost, from_stock) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        orderId, i.product_id, p ? p.name : i.name, i.qty, i.price, i.cost, i.from_stock);
+    }
+  }
+
+  const mustBeOpen = (current) => {
+    if (!OPEN.includes(current.status)) throw new AppError(409, `This order is already ${current.status === 'done' ? 'completed' : 'cancelled'}.`);
+  };
+
   return {
     auth,
     settings,
@@ -177,7 +312,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
       });
       const copy = openFile(file);
       try {
-        await copy.script(SCHEMA);
+        await prepare(copy);
         await copy.tx(async (q) => {
           for (const [table, rows] of tables) {
             for (const row of rows) {
@@ -300,25 +435,15 @@ async function openStore(db, { now = () => new Date() } = {}) {
           if (p.stock < qty) throw new AppError(409, `Only ${p.stock} ${p.unit} of ${p.name} left in stock.`);
           return { p, qty };
         });
-        const subtotal = lines.reduce((sum, { p, qty }) => sum + p.price * qty, 0);
-        const cost = lines.reduce((sum, { p, qty }) => sum + p.cost * qty, 0);
-        if (discount > subtotal) throw new AppError(400, 'The discount is larger than the sale.');
-        const total = subtotal - discount;
+        const total = lines.reduce((sum, { p, qty }) => sum + p.price * qty, 0) - discount;
+        if (total < 0) throw new AppError(400, 'The discount is larger than the sale.');
         if (input.expected_total !== undefined && input.expected_total !== total) {
           throw new AppError(409, 'A price changed since you started this sale. Check the new total and try again.');
         }
-
-        const at = now();
-        const { id: saleId } = await q.run(
-          `INSERT INTO sales (ref, created_at, day, customer, payment, note, subtotal, discount, total, cost)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ref, at.toISOString(), localDay(at), customer, payment, note, subtotal, discount, total, cost,
-        );
-        for (const { p, qty } of lines) {
-          await q.run('INSERT INTO sale_items (sale_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)',
-            saleId, p.id, p.name, qty, p.price, p.cost);
-          await move(q, p.id, -qty, 'Sale', { saleId });
-        }
+        const saleId = await recordSale(q, {
+          ref, customer, payment, note, discount,
+          lines: lines.map(({ p, qty }) => ({ product_id: p.id, name: p.name, qty, price: p.price, cost: p.cost })),
+        });
         return sale(q, saleId);
       });
     },
@@ -327,9 +452,115 @@ async function openStore(db, { now = () => new Date() } = {}) {
       const current = await sale(q, id);
       if (current.voided_at) throw new AppError(409, 'That sale is already voided.');
       await q.run('UPDATE sales SET voided_at = ? WHERE id = ?', now().toISOString(), id);
-      for (const item of current.items) await move(q, item.product_id, item.qty, 'Voided sale', { saleId: id });
+      const custom = await q.get('SELECT id FROM products WHERE custom = 1');
+      for (const item of current.items) {
+        if (item.product_id !== custom?.id) await move(q, item.product_id, item.qty, 'Voided sale', { saleId: id });
+      }
+      // An order goes back to Ready. Its items are in stock now, so completing it again takes them from there.
+      const order = await q.get('SELECT id FROM orders WHERE sale_id = ?', id);
+      if (order) {
+        await q.run("UPDATE orders SET status = 'ready', sale_id = NULL WHERE id = ?", order.id);
+        await q.run('UPDATE order_items SET from_stock = 1 WHERE order_id = ? AND product_id IS NOT NULL', order.id);
+        await logEvent(q, order.id, 'Sale voided, back to Ready');
+      }
       return sale(q, id);
     }),
+
+    // view: open (soonest due first), done or cancelled (newest first).
+    async orders({ view = 'open', q: searchText } = {}) {
+      const statuses = { open: OPEN, done: ['done'], cancelled: ['cancelled'] }[view];
+      if (!statuses) throw new AppError(400, 'Choose which orders to show.');
+      let filter = `o.status IN (${statuses.map(() => '?').join(', ')})`;
+      const args = [...statuses];
+      const search = text(searchText, 'Search');
+      if (search) {
+        filter += ` AND (instr(lower(o.customer), lower(?)) OR instr(lower(o.contact), lower(?)) OR instr(lower(o.delivery), lower(?)) OR o.id = ?
+          OR EXISTS (SELECT 1 FROM order_items x WHERE x.order_id = o.id AND instr(lower(x.name), lower(?))))`;
+        args.push(search, search, search, /^#?\d{1,9}$/.test(search) ? Number(search.replace('#', '')) : -1, search);
+      }
+      const sort = view === 'open' ? "o.due = '', o.due, o.id" : 'o.id DESC';
+      const rows = await db.all(`SELECT o.* FROM orders o WHERE ${filter} ORDER BY ${sort} LIMIT 500`, ...args);
+      const items = await db.all(`SELECT i.* FROM order_items i JOIN orders o ON o.id = i.order_id WHERE ${filter} ORDER BY i.id`, ...args);
+      const byOrder = Map.groupBy(items, (i) => i.order_id);
+      return rows.map((r) => ({ ...r, items: byOrder.get(r.id) ?? [] }));
+    },
+
+    order: (id) => order(db, id),
+
+    async createOrder(input) {
+      const ref = text(input.ref, 'Reference', { max: 80 }) || null;
+      const { items, fields } = orderFields(input);
+      return tx(async (q) => {
+        const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
+        if (existing) return order(q, existing.id);
+        const columns = ['ref', 'created_at', ...Object.keys(fields)];
+        const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+          ref, now().toISOString(), ...Object.values(fields));
+        await saveOrderItems(q, id, items);
+        await logEvent(q, id, 'Order created');
+        return order(q, id);
+      });
+    },
+
+    async updateOrder(id, input) {
+      const { items, fields } = orderFields(input);
+      return tx(async (q) => {
+        const current = await order(q, id);
+        mustBeOpen(current);
+        await q.run(`UPDATE orders SET ${Object.keys(fields).map((f) => `${f} = ?`).join(', ')} WHERE id = ?`, ...Object.values(fields), id);
+        await q.run('DELETE FROM order_items WHERE order_id = ?', id);
+        await saveOrderItems(q, id, items, new Set(current.items.map((i) => i.product_id)));
+        if (fields.paid !== current.paid) await logEvent(q, id, 'Payment updated');
+        return order(q, id);
+      });
+    },
+
+    async setOrderStatus(id, input) {
+      if (!Object.hasOwn(EVENTS, input.status)) throw new AppError(400, 'Choose a status from the list.');
+      return tx(async (q) => {
+        const current = await order(q, id);
+        if (current.status === 'done') throw new AppError(409, 'This order is completed. Void its sale to reopen it.');
+        if (current.status === input.status) return current;
+        await q.run('UPDATE orders SET status = ? WHERE id = ?', input.status, id);
+        await logEvent(q, id, current.status === 'cancelled' ? 'Reopened' : EVENTS[input.status]);
+        return order(q, id);
+      });
+    },
+
+    // Records the sale at the prices agreed in the order, and takes the items out of stock.
+    async completeOrder(id, input) {
+      const payment = text(input.payment, 'Payment method', { required: true, max: 60 });
+      return tx(async (q) => {
+        const current = await order(q, id);
+        if (current.status === 'done') return current; // a repeated click
+        mustBeOpen(current);
+        if (input.expected_total !== undefined && input.expected_total !== current.total) {
+          throw new AppError(409, 'This order changed since you opened it. Check the new total and try again.');
+        }
+        const needed = new Map();
+        const lines = [];
+        for (const i of current.items) {
+          if (!i.product_id) {
+            lines.push({ ...i, product_id: await customProductId(q), custom: true });
+            continue;
+          }
+          const p = await q.get('SELECT * FROM products WHERE id = ?', i.product_id);
+          if (i.from_stock) {
+            needed.set(p.id, (needed.get(p.id) ?? 0) + i.qty);
+            if (needed.get(p.id) > p.stock) {
+              throw new AppError(409, `Only ${p.stock} ${p.unit} of ${p.name} in stock. Add stock first, or edit the order and choose "Print to order".`);
+            }
+          }
+          lines.push({ ...i, cost: p.cost, printed: !i.from_stock });
+        }
+        const saleId = await recordSale(q, {
+          ref: null, customer: current.customer, payment, note: `Order #${String(id).padStart(4, '0')}`, discount: current.discount, lines,
+        });
+        await q.run("UPDATE orders SET status = 'done', sale_id = ? WHERE id = ?", saleId, id);
+        await logEvent(q, id, 'Completed');
+        return order(q, id);
+      });
+    },
 
     async sales({ from, to, q: searchText } = {}) {
       const where = ['1 = 1'];

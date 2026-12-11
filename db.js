@@ -70,4 +70,16 @@ function openTurso(url, authToken) {
   };
 }
 
-module.exports = { openFile, openTurso };
+// Adds columns that databases made by earlier versions do not have yet. Returns true if any were missing.
+async function addColumns(db, table, columns) {
+  const have = new Set((await db.all(`SELECT name FROM pragma_table_info('${table}')`)).map((c) => c.name));
+  const missing = Object.entries(columns).filter(([name]) => !have.has(name));
+  for (const [name, type] of missing) {
+    await db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`).catch((err) => {
+      if (!/duplicate column/i.test(err.message)) throw err; // another copy of the app added it first
+    });
+  }
+  return missing.length > 0;
+}
+
+module.exports = { openFile, openTurso, addColumns };

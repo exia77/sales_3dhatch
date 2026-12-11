@@ -84,7 +84,8 @@ test('every API call and download is locked until signed in', async (t) => {
   const b = (await start(t)).browser();
   const locked = [['GET', '/api/products'], ['POST', '/api/products'], ['PUT', '/api/products/1'], ['POST', '/api/products/1/archive'],
     ['POST', '/api/products/1/stock'], ['GET', '/api/products/1/movements'], ['GET', '/api/sales'], ['POST', '/api/sales'],
-    ['POST', '/api/sales/1/void'], ['GET', '/api/settings'], ['PUT', '/api/settings'], ['POST', '/api/password'],
+    ['POST', '/api/sales/1/void'], ['GET', '/api/orders'], ['POST', '/api/orders'], ['GET', '/api/orders/1'], ['PUT', '/api/orders/1'],
+    ['POST', '/api/orders/1/status'], ['POST', '/api/orders/1/complete'], ['GET', '/api/settings'], ['PUT', '/api/settings'], ['POST', '/api/password'],
     ['POST', '/api/two-step/start'], ['POST', '/api/two-step/confirm'], ['POST', '/api/two-step/stop']];
   for (const token of [null, '', 'made-up']) {
     if (token !== null) b.jar.set('hatch_session', token);
@@ -340,6 +341,7 @@ test('backups hold every record, no login, and can be opened again', async (t) =
   await b.setup();
   const p = (await b.post('/api/products', { name: 'Dragon', sku: 'D', category: '', unit: 'pcs', for_sale: true, cost: 100, price: 900, low_stock: 1, stock: 5 })).json;
   await b.post('/api/sales', { items: [{ product_id: p.id, qty: 2 }], payment: 'Cash', customer: 'Ana' });
+  await b.post('/api/orders', { customer: 'Ben', items: [{ product_id: p.id, qty: 1, price: 900 }, { name: 'Trophy', qty: 1, price: 500 }] });
   const file = path.join(dir, 'copy.db');
   fs.writeFileSync(file, (await b.get('/export/backup.db')).buffer);
   const raw = new DatabaseSync(file);
@@ -350,6 +352,7 @@ test('backups hold every record, no login, and can be opened again', async (t) =
   assert.deepEqual(plain(await restored.products()), plain(await store.products()));
   assert.deepEqual(plain(await restored.sales()), plain(await store.sales()));
   assert.deepEqual(plain(await restored.movements(p.id)), plain(await store.movements(p.id)));
+  assert.deepEqual(plain(await restored.order(1)), plain(await store.order(1)));
   assert.equal(await restored.auth.setupNeeded(), true);
   assert.equal((await restored.createSale({ items: [{ product_id: p.id, qty: 1 }], payment: 'Cash' })).id, 2);
   await restored.close();
