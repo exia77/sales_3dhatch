@@ -373,7 +373,7 @@ async function sellView() {
   const sellable = state.products.filter((p) => !p.archived && p.for_sale);
   if (!sellable.length) {
     return {
-      content: html`<div class="head"><h1>New sale</h1></div>
+      content: html`<div class="head"><h1>New sale</h1><a class="btn" href="#orders">Back to orders</a></div>
         <div class="card empty"><img src="/mark.png" alt=""><h2>Nothing to sell yet</h2><p>Add an item with a price first.</p>
         <button class="primary" data-act="new-product">Add item</button></div>`,
     };
@@ -382,7 +382,7 @@ async function sellView() {
 
   return {
     content: html`
-      <div class="head"><h1>New sale</h1></div>
+      <div class="head"><h1>New sale</h1><a class="btn" href="#orders">Back to orders</a></div>
       <div class="sell">
         <section aria-label="Items">
           <div class="filters"><label class="grow">Find an item<input type="search" id="find" placeholder="Name, SKU or category" autocomplete="off"></label></div>
@@ -531,7 +531,8 @@ function showReceipt(sale, title) {
 
 const STATUS = { new: 'New', printing: 'Printing', ready: 'Ready', done: 'Completed', cancelled: 'Cancelled' };
 const NEXT = { new: ['printing', 'Start printing'], printing: ['ready', 'Mark ready'] };
-const orderFilter = { view: 'open', q: '' };
+const openFilter = { view: 'open', q: '' };
+const closedFilter = { view: 'done', q: '' };
 
 const itemList = (items) => items.map((i) => `${i.qty} × ${i.name}`).join(', ');
 
@@ -551,36 +552,51 @@ function balanceText(order) {
   return left > 0 ? `${cash(left)} left to pay` : 'Paid in full';
 }
 
-async function ordersView() {
+const ORDER_TABS = { open: ['Open orders', () => orderList(openFilter)], closed: ['Closed orders', () => orderList(closedFilter)], sales: ['Sales history', salesHistory] };
+
+async function ordersView(tabName) {
   await loadProducts();
+  const current = Object.hasOwn(ORDER_TABS, tabName ?? '') ? tabName : 'open';
+  const tab = ORDER_TABS[current][1]();
   return {
     content: html`
-      <div class="head"><h1>Orders</h1><button class="primary" data-act="new-order">New order</button></div>
+      <div class="head"><h1>Orders</h1>${current === 'sales'
+        ? html`<div class="row"><a class="btn" id="export">Export CSV</a><a class="btn primary" href="#sell">New sale</a></div>`
+        : html`<div class="row"><a class="btn" href="#sell">New sale</a><button class="primary" data-act="new-order">New order</button></div>`}</div>
+      <nav class="tabs" aria-label="Orders">${Object.entries(ORDER_TABS).map(([key, [label]]) => html`<a href="#orders${key === 'open' ? '' : `/${key}`}" ${key === current && html`aria-current="page"`}>${label}</a>`)}</nav>
+      ${tab.content}`,
+    mount: tab.mount,
+  };
+}
+
+function orderList(filter) {
+  return {
+    content: html`
       <div class="filters">
-        <label>Show<select id="view">${[['open', 'Open orders'], ['done', 'Completed'], ['cancelled', 'Cancelled']]
-          .map(([v, l]) => html`<option value="${v}" ${orderFilter.view === v && html`selected`}>${l}</option>`)}</select></label>
-        <label class="grow">Search<input type="search" id="q" value="${orderFilter.q}" placeholder="Customer, item, order or tracking number" autocomplete="off"></label>
+        ${filter === closedFilter && html`<label>Show<select id="view">${[['done', 'Completed'], ['cancelled', 'Cancelled']]
+          .map(([v, l]) => html`<option value="${v}" ${filter.view === v && html`selected`}>${l}</option>`)}</select></label>`}
+        <label class="grow">Search<input type="search" id="q" value="${filter.q}" placeholder="Customer, item, order or tracking number" autocomplete="off"></label>
       </div>
       <div id="orders"></div>`,
     async mount() {
       let request = 0;
       const load = async () => {
         const mine = ++request;
-        const rows = await api('GET', `/api/orders?${new URLSearchParams(orderFilter)}`);
+        const rows = await api('GET', `/api/orders?${new URLSearchParams(filter)}`);
         if (mine !== request || !$('#orders')) return; // a newer search has started
-        put($('#orders'), orderFilter.view === 'open' ? board(rows) : closedOrders(rows));
+        put($('#orders'), filter === openFilter ? board(rows) : closedOrders(rows));
       };
       const reload = () => load().catch((err) => toast(err.message));
-      $('#view').addEventListener('change', (e) => { orderFilter.view = e.target.value; reload(); });
+      $('#view')?.addEventListener('change', (e) => { filter.view = e.target.value; reload(); });
       let timer;
-      $('#q').addEventListener('input', (e) => { orderFilter.q = e.target.value; clearTimeout(timer); timer = setTimeout(reload, 200); });
+      $('#q').addEventListener('input', (e) => { filter.q = e.target.value; clearTimeout(timer); timer = setTimeout(reload, 200); });
       await load();
     },
   };
 }
 
 function board(rows) {
-  if (!rows.length && !orderFilter.q) {
+  if (!rows.length && !openFilter.q) {
     return html`<div class="card empty"><img src="/mark.png" alt=""><h2>No open orders</h2>
       <p>Add an order when a customer asks for something, then follow it from printing to pickup.</p></div>`;
   }
@@ -607,7 +623,7 @@ function closedOrders(rows) {
     <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${when(o.created_at)}</td><td class="name">${itemList(o.items)}</td>
       <td>${o.customer}</td><td class="num amount">${cash(o.total)}</td>
       <td class="actions"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></td></tr>`)}</tbody></table>`
-    : html`<p class="empty">${orderFilter.q ? 'No orders match your search.' : `No ${STATUS[orderFilter.view].toLowerCase()} orders yet.`}</p>`}</div>`;
+    : html`<p class="empty">${closedFilter.q ? 'No orders match your search.' : `No ${STATUS[closedFilter.view].toLowerCase()} orders yet.`}</p>`}</div>`;
 }
 
 async function orderDetails(id) {
@@ -735,8 +751,9 @@ async function orderDialog(id) {
       };
       if (o) await api('PUT', `/api/orders/${o.id}`, body); else await api('POST', '/api/orders', body);
       dialog.close();
-      if (!o) Object.assign(orderFilter, { view: 'open', q: '' });
-      await render();
+      if (!o) openFilter.q = '';
+      if (!o && location.hash === '#orders/closed') location.hash = 'orders'; // show the new order
+      else await render();
       toast(o ? 'Changes saved' : 'Order added');
     });
   });
@@ -934,10 +951,9 @@ function rangeDates() {
   }
 }
 
-async function salesView() {
+function salesHistory() {
   return {
     content: html`
-      <div class="head"><h1>Sales</h1><div class="row"><a class="btn" id="export">Export CSV</a><a class="btn primary" href="#sell">New sale</a></div></div>
       <div class="filters">
         <label>Period<select id="range">${[['today', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['month', 'This month'], ['all', 'All time'], ['custom', 'Custom dates']]
           .map(([v, l]) => html`<option value="${v}" ${salesFilter.range === v && html`selected`}>${l}</option>`)}</select></label>
@@ -1274,14 +1290,15 @@ document.addEventListener('click', async (e) => {
   try { await actions[el.dataset.act](Number(el.dataset.id), el); } catch (err) { toast(err.message); }
 });
 
-const views = { dashboard: dashboardView, sell: sellView, orders: ordersView, inventory: inventoryView, sales: salesView, settings: settingsView };
+const views = { dashboard: dashboardView, sell: sellView, orders: ordersView, inventory: inventoryView, settings: settingsView };
 let renderId = 0;
 async function render() {
   const mine = ++renderId;
+  if (location.hash === '#sales') history.replaceState(null, '', '#orders/sales'); // old bookmarks
   const [page, tab] = location.hash.slice(1).split('/');
   const name = Object.hasOwn(views, page) ? page : 'dashboard';
   for (const a of document.querySelectorAll('.side nav a')) {
-    if (a.hash === `#${name}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    if (a.hash === `#${name === 'sell' ? 'orders' : name}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
   try {
     if (!state.settings.currency) state.settings = await api('GET', '/api/settings');

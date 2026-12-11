@@ -18,13 +18,14 @@ It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to 
   - **Overview**: today's sales, profit, low stock, best sellers and latest sales.
   - **Sales**: which items earn the most, plus sales by category, weekday, payment method and customer.
   - **Inventory**: how long each product will last at its current rate of sale, what is not selling, and where your stock value sits.
-- **New sale**: choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed.
 - **Orders**: jobs customers have asked for. Follow each one through New, Printing and Ready, with its due date, deposit and delivery details. **Complete** records the sale and updates stock.
   - **From stock** takes the item out of stock when the order is completed. **Print to order** is for pieces you make for that order, so it needs no stock.
   - **Add custom item** is for one-off jobs that are not in your inventory.
   - A deposit counts in your sales only when the order is completed. To undo a completed order, void its sale.
+  - **New sale** (a button here and on the Dashboard) is for walk-in customers who buy on the spot. Choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed.
+  - **Closed orders** lists completed and cancelled orders.
+  - **Sales history** lists every sale, from New sale and from completed orders. Search it, reprint receipts, void a sale (this returns its stock) and export to CSV.
 - **Inventory**: add and edit items. Use **Stock** to add new stock, record used or damaged items, or correct a count. Every change is kept in the stock history. Untick "I sell this item" for supplies such as filament.
-- **Sales**: search past sales, reprint receipts, void a sale (this returns its stock) and export to CSV.
 - **Settings**: shop name, currency, payment methods, receipt message and backup.
 
 Profit is the sale total minus the "Cost to make" saved on each item at the time of the sale. It does not include rent, electricity or other expenses, or supplies marked as used.
