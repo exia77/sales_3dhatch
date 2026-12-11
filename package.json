@@ -1,0 +1,13 @@
+{
+  "name": "3dhatch-sales-inventory",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sales and inventory for 3DHatch",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "reset-login": "node --disable-warning=ExperimentalWarning reset-login.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "engines": { "node": ">=22.13" }
+}

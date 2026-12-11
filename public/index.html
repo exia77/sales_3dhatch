@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3DHatch Sales &amp; Inventory</title>
+  <link rel="icon" type="image/png" href="/mark.png">
+  <link rel="apple-touch-icon" href="/mark.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="signed-out">
+  <header class="side">
+    <a class="brand" href="#dashboard" aria-label="3DHatch dashboard">
+      <img class="brand-full" src="/logo.png" alt="3DHatch" width="500" height="700">
+      <img class="brand-mark" src="/mark.png" alt="" width="256" height="256">
+    </a>
+    <nav aria-label="Main">
+      <a href="#dashboard">Dashboard</a>
+      <a href="#sell">New sale</a>
+      <a href="#inventory">Inventory</a>
+      <a href="#sales">Sales</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <div class="account"><span class="muted small">Signed in as <b id="who"></b></span><button class="link" data-act="sign-out">Sign out</button></div>
+  </header>
+  <main id="main" tabindex="-1"></main>
+  <dialog id="dialog"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <noscript>This app needs JavaScript turned on.</noscript>
+  <script src="/app.js"></script>
+</body>
+</html>

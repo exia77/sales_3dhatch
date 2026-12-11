@@ -1,0 +1,929 @@
+'use strict';
+
+/* ---------- Helpers ---------- */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const main = $('#main');
+const dialog = $('#dialog');
+
+// Tagged template that escapes every value, unless it is itself html`...`.
+class Html { constructor(s) { this.s = s; } toString() { return this.s; } }
+const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const part = (v) => {
+  if (v instanceof Html) return v.s;
+  if (Array.isArray(v)) return v.map(part).join('');
+  if (v == null || v === false) return '';
+  return String(v).replace(/[&<>"']/g, (c) => ESC[c]);
+};
+const html = (strings, ...values) =>
+  new Html(strings.reduce((out, s, i) => out + s + (i < values.length ? part(values[i]) : ''), ''));
+const put = (el, content) => { el.innerHTML = part(content); };
+
+async function api(method, url, body) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Cannot reach the app. Check that 3DHatch is still running, then try again.');
+  }
+  const data = await res.json();
+  // The session ended. The current sale is kept, so it is still there after signing in again.
+  if (res.status === 401) signInPage('Please sign in again to continue.');
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+const state = { products: [], settings: {}, cart: new Map(), saleRef: null };
+const loadProducts = async () => { state.products = await api('GET', '/api/products'); };
+const findProduct = (id) => state.products.find((p) => p.id === id);
+
+const cash = (cents) => new Intl.NumberFormat('en-PH', {
+  style: 'currency', currency: state.settings.currency, currencyDisplay: 'narrowSymbol',
+}).format(cents / 100);
+const cashShort = (cents) => new Intl.NumberFormat('en-PH', {
+  style: 'currency', currency: state.settings.currency, currencyDisplay: 'narrowSymbol',
+  notation: cents >= 1_000_000 ? 'compact' : 'standard', maximumFractionDigits: cents >= 1_000_000 ? 1 : cents % 100 ? 2 : 0,
+  minimumFractionDigits: 0,
+}).format(cents / 100);
+const toCents = (value) => Math.round(Number(value || 0) * 100);
+const fromCents = (cents) => (cents / 100).toFixed(2);
+const count = (n, one, many = `${one}s`) => `${n.toLocaleString('en-PH')} ${n === 1 ? one : many}`;
+const saleNo = (id) => `#${String(id).padStart(4, '0')}`;
+const when = (iso) => new Date(iso).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const dayDate = (key) => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
+const dayLabel = (key, opts = { month: 'short', day: 'numeric' }) => dayDate(key).toLocaleDateString('en-PH', opts);
+const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const isLow = (p) => p.stock <= p.low_stock;
+const methods = () => state.settings.paymentMethods.split(',').map((m) => m.trim());
+
+let toastTimer;
+function toast(message) {
+  const el = $('#toast');
+  // Dialogs sit in the browser's top layer, so this is only shown once they close.
+  el.textContent = message;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function openDialog(content) {
+  put(dialog, content);
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+}
+dialog.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) dialog.close(); });
+
+// Runs a save: blocks double clicks and shows any error next to the form.
+async function submit(root, button, action) {
+  const error = $('[data-error]', root);
+  if (error) error.hidden = true;
+  button.disabled = true;
+  try {
+    await action();
+  } catch (err) {
+    if (error) { error.textContent = err.message; error.hidden = false; error.scrollIntoView({ block: 'nearest' }); } else toast(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+const errorBox = html`<p class="error" data-error role="alert" hidden></p>`;
+
+/* ---------- Dashboard ---------- */
+
+const PERIODS = { 7: 'last 7 days', 14: 'last 14 days', 30: 'last 30 days', month: 'this month' };
+const dashboard = { period: '30' };
+
+// The chosen period and the one before it, as lists of day keys and dates.
+function dashboardDates() {
+  const now = new Date();
+  const [y, m, d] = [now.getFullYear(), now.getMonth(), now.getDate()];
+  const monthly = dashboard.period === 'month';
+  const length = monthly ? d : Number(dashboard.period);
+  const days = Array.from({ length }, (_, i) => dayKey(new Date(y, m, d - length + 1 + i)));
+  return {
+    days,
+    prevFrom: dayKey(monthly ? new Date(y, m - 1, 1) : new Date(y, m, d - length * 2 + 1)),
+    // For a month, compare with the same days of last month (or its last day, if it was shorter).
+    prevTo: dayKey(monthly ? new Date(y, m - 1, Math.min(d, new Date(y, m, 0).getDate())) : new Date(y, m, d - length)),
+    prevName: monthly ? 'the same days last month' : `the previous ${length} days`,
+  };
+}
+
+const sumOf = (rows, value) => rows.reduce((sum, row) => sum + value(row), 0);
+
+function niceMax(value) {
+  // Axis top in whole currency units, split into 4 even steps.
+  const step = value / 100 / 4;
+  const mag = 10 ** Math.floor(Math.log10(step));
+  const nice = [1, 2, 2.5, 5, 10].find((n) => n * mag >= step) * mag;
+  return nice * 4 * 100;
+}
+
+function chart(days) {
+  const peak = Math.max(...days.map((d) => d.total));
+  const steps = [0, 1, 2, 3, 4];
+  const gridlines = steps.map((n) => html`<div class="grid" style="bottom:${n * 25}%"></div>`);
+  if (!peak) return html`<div class="plot">${gridlines}<p class="no-data">No sales in this period yet. Each day's total will show here.</p></div>`;
+
+  const top = niceMax(peak);
+  const every = days.length > 14 ? 5 : 1;
+  let month = '';
+  const labels = days.map((d, i) => {
+    if (i % every) return '';
+    const isNew = d.day.slice(0, 7) !== month;
+    month = d.day.slice(0, 7);
+    return isNew ? dayLabel(d.day) : dayDate(d.day).getDate();
+  });
+  const edge = (i) => (i < days.length * 0.2 ? 'tip-left' : i >= days.length * 0.8 ? 'tip-right' : '');
+  return html`
+    <div class="chart">
+      <div class="yaxis" aria-hidden="true">${steps.map((n) => html`<span style="bottom:${n * 25}%">${cashShort((top / 4) * n)}</span>`)}</div>
+      <div class="plot" role="group" aria-label="Sales per day">
+        ${gridlines}
+        ${days.map((d, i) => html`
+          <div class="slot ${edge(i)}" tabindex="0" role="img" aria-label="${dayLabel(d.day)}: ${cash(d.total)}, ${count(d.orders, 'sale')}">
+            ${d.total > 0 && html`<i style="height:${(d.total / top) * 100}%"></i>`}
+            <span class="tip"><b>${cash(d.total)}</b>${dayLabel(d.day, { weekday: 'short', month: 'short', day: 'numeric' })} · ${count(d.orders, 'sale')}</span>
+          </div>`)}
+      </div>
+      <div class="xaxis" aria-hidden="true">${labels.map((l) => html`<span>${l}</span>`)}</div>
+    </div>
+    <details><summary>View as table</summary>
+      <table><thead><tr><th>Day</th><th class="num">Sales</th><th class="num">Total</th></tr></thead>
+      <tbody>${days.map((d) => html`<tr><td>${dayLabel(d.day)}</td><td class="num">${d.orders}</td><td class="num">${cash(d.total)}</td></tr>`)}</tbody></table>
+    </details>`;
+}
+
+// Everything the three tabs need, worked out from the sales list and the items.
+async function loadAnalytics() {
+  const { days, prevFrom, prevTo, prevName } = dashboardDates();
+  const [rows] = await Promise.all([api('GET', `/api/sales?from=${prevFrom}`), loadProducts()]);
+  state.sales = rows; // lets the View buttons open a receipt
+  const counted = rows.filter((s) => !s.voided_at);
+  const sales = counted.filter((s) => s.day >= days[0]);
+
+  const perDay = new Map(days.map((day) => [day, { day, orders: 0, total: 0 }]));
+  const items = new Map();
+  for (const s of sales) {
+    const d = perDay.get(s.day);
+    if (d) { d.orders += 1; d.total += s.total; }
+    for (const i of s.items) {
+      // Share a sale's discount across its items, so item totals add up to the sales total.
+      const revenue = s.subtotal ? (i.qty * i.price * s.total) / s.subtotal : 0;
+      const row = items.get(i.product_id) ?? { product: findProduct(i.product_id), qty: 0, revenue: 0, profit: 0 };
+      row.qty += i.qty;
+      row.revenue += revenue;
+      row.profit += revenue - i.qty * i.cost;
+      items.set(i.product_id, row);
+    }
+  }
+  return {
+    days, prevName, sales, items,
+    perDay: [...perDay.values()],
+    before: counted.filter((s) => s.day <= prevTo),
+    today: counted.filter((s) => s.day === dayKey(new Date())),
+    active: state.products.filter((p) => !p.archived),
+    period: PERIODS[dashboard.period],
+  };
+}
+
+const measures = (sales) => {
+  const total = sumOf(sales, (s) => s.total);
+  return {
+    total,
+    profit: sumOf(sales, (s) => s.total - s.cost),
+    average: sales.length ? total / sales.length : 0,
+    units: sumOf(sales, (s) => sumOf(s.items, (i) => i.qty)),
+  };
+};
+const compared = (now, before, name) => {
+  if (!(before > 0)) return '';
+  const change = Math.round(((now - before) / before) * 100);
+  return change ? `${change > 0 ? 'Up' : 'Down'} ${Math.abs(change)}% on ${name}` : `Same as ${name}`;
+};
+const groupSum = (rows, key, value) => {
+  const groups = new Map();
+  for (const row of rows) groups.set(key(row), (groups.get(key(row)) ?? 0) + value(row));
+  return [...groups].sort((a, b) => b[1] - a[1]);
+};
+const tile = (label, value, sub) => html`<div class="card tile"><span class="muted">${label}</span><strong>${value}</strong><span class="muted small">${sub}</span></div>`;
+const card = (title, content, note) => html`<section class="card"><h2>${title}</h2>${note && html`<p class="muted small note">${note}</p>`}${content}</section>`;
+const hint = (message) => html`<p class="muted">${message}</p>`;
+
+// Labelled amounts with a bar each, for comparing a few groups.
+function bars(rows, empty) {
+  const peak = Math.max(0, ...rows.map(([, value]) => value));
+  if (!peak) return hint(empty);
+  return html`<ul class="list">${rows.map(([name, value]) => html`<li class="pay"><span>${name}</span><b class="num">${cash(value)}</b>
+    <span class="track" aria-hidden="true">${value > 0 && html`<i style="width:${(value / peak) * 100}%"></i>`}</span></li>`)}</ul>`;
+}
+
+function overviewTab({ sales, before, today, items, active, perDay, period, prevName }) {
+  const now = measures(sales);
+  const low = active.filter(isLow).sort((a, b) => a.stock - b.stock);
+  const best = [...items.values()].sort((a, b) => b.qty - a.qty).slice(0, 5);
+  const change = compared(now.total, measures(before).total, prevName);
+  return html`
+    <div class="tiles">
+      ${tile('Sales today', cash(measures(today).total), count(today.length, 'sale'))}
+      ${tile(`Sales ${period}`, cash(now.total), `${count(sales.length, 'sale')}${change && `. ${change}`}`)}
+      ${tile(`Profit ${period}`, cash(now.profit), now.total ? `${Math.round((now.profit / now.total) * 100)}% of sales, after item cost` : 'Sales minus item cost')}
+      ${tile('Stock value now', cash(sumOf(active, (p) => p.stock * p.cost)), `${count(active.length, 'item')}, at cost`)}
+    </div>
+    ${card(`Sales per day, ${period}`, chart(perDay))}
+    <div class="cols">
+      ${card('Low stock now', low.length ? html`<ul class="list">${low.slice(0, 5).map((p) => html`<li>
+          <span>${p.name}<br><span class="tag low">${p.stock ? `${p.stock} ${p.unit} left` : 'Out of stock'}</span></span>
+          <button data-act="stock" data-id="${p.id}" aria-label="Restock ${p.name}">Restock</button></li>`)}</ul>
+        ${low.length > 5 && html`<p class="muted small">And ${low.length - 5} more in <a href="#inventory">Inventory</a>.</p>`}`
+        : hint(active.length ? 'Everything is above its low-stock level.' : 'Items that need restocking will show here.'))}
+      ${card(`Best sellers, ${period}`, best.length
+        ? html`<ul class="list">${best.map((b) => html`<li><span>${b.product.name}</span><span class="num">${b.qty.toLocaleString('en-PH')} sold</span></li>`)}</ul>`
+        : hint('Your most sold items will show here.'))}
+    </div>
+    <div class="below">${card(`Latest sales, ${period}`, sales.length ? html`<ul class="list">${sales.slice(0, 5).map((s) => html`<li>
+        <span>${s.items.map((i) => `${i.qty} × ${i.name}`).join(', ')}<br><span class="muted small">${saleNo(s.id)}, ${when(s.created_at)}</span></span>
+        <span class="row end"><b class="num">${cash(s.total)}</b><button data-act="view-sale" data-id="${s.id}" aria-label="View sale ${saleNo(s.id)}">View</button></span></li>`)}</ul>`
+      : hint('Sales you record will show here.'))}</div>`;
+}
+
+const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+function salesTab({ sales, before, items, perDay, period, prevName }) {
+  const now = measures(sales);
+  const prev = measures(before);
+  const rows = [...items.values()].sort((a, b) => b.revenue - a.revenue);
+  // Averages, because a period can hold more of one weekday than another.
+  const weekdays = WEEKDAYS.flatMap((name, i) => {
+    const matching = perDay.filter((d) => (dayDate(d.day).getDay() + 6) % 7 === i);
+    return matching.length ? [[name, sumOf(matching, (d) => d.total) / matching.length]] : [];
+  });
+  const customers = groupSum(sales.filter((s) => s.customer), (s) => s.customer, (s) => s.total).slice(0, 5);
+  return html`
+    <div class="tiles">
+      ${tile('Sales', cash(now.total), compared(now.total, prev.total, prevName) || count(sales.length, 'sale'))}
+      ${tile('Profit', cash(now.profit), compared(now.profit, prev.profit, prevName) || 'Sales minus item cost')}
+      ${tile('Average sale', cash(now.average), compared(now.average, prev.average, prevName) || 'Sales divided by number of sales')}
+      ${tile('Items sold', now.units.toLocaleString('en-PH'), compared(now.units, prev.units, prevName) || `In ${count(sales.length, 'sale')}`)}
+    </div>
+    ${card(`Sales per day, ${period}`, chart(perDay))}
+    <div class="below">${card('What earns the most', rows.length ? html`<div class="scroll"><table class="stack labelled">
+      <thead><tr><th>Item</th><th class="num">Sold</th><th class="num">Sales</th><th class="num">Share of sales</th><th class="num">Profit</th><th class="num">Margin</th></tr></thead>
+      <tbody>${rows.map((r) => html`<tr><td class="name"><b>${r.product.name}</b></td>
+        <td class="num" data-label="Sold">${r.qty.toLocaleString('en-PH')}</td>
+        <td class="num" data-label="Sales">${cash(r.revenue)}</td>
+        <td class="num" data-label="Share of sales">${now.total ? Math.round((r.revenue / now.total) * 100) : 0}%</td>
+        <td class="num" data-label="Profit">${cash(r.profit)}</td>
+        <td class="num" data-label="Margin">${r.revenue ? `${Math.round((r.profit / r.revenue) * 100)}%` : 'None'}</td></tr>`)}</tbody></table></div>`
+      : hint('Each item you sell will show here with its sales, profit and margin.'), rows.length > 0 && 'Margin is the part of each sale you keep after the cost to make. Discounts are shared across the items in a sale.')}</div>
+    <div class="cols">
+      ${card('Sales by category', bars(groupSum(rows, (r) => r.product.category || 'No category', (r) => r.revenue), 'Categories will be compared here.'))}
+      ${card('Average sales by weekday', bars(weekdays, 'Your busiest days of the week will show here.'))}
+      ${card('Payments received', bars(groupSum(sales, (s) => s.payment, (s) => s.total), 'Totals for cash, GCash and other methods will show here.'))}
+      ${card('Top customers', bars(customers, 'Enter a customer name on a sale to see your top customers here.'))}
+    </div>`;
+}
+
+const MIN_HISTORY = 7; // days of sales needed before estimating how long stock lasts
+
+function inventoryTab({ items, active, days, period }) {
+  const products = active.filter((p) => p.for_sale);
+  const low = active.filter(isLow);
+  const out = active.filter((p) => !p.stock);
+  const rows = products.map((p) => {
+    const sold = items.get(p.id)?.qty ?? 0;
+    // An item added partway through the period has only been on sale since then.
+    const age = days.filter((d) => d >= dayKey(new Date(p.created_at))).length;
+    const perDay = age >= MIN_HISTORY ? sold / age : null;
+    const left = !p.stock ? 0 : perDay ? Math.floor(p.stock / perDay) : Infinity;
+    return { p, sold, age, perDay, left };
+  }).sort((a, b) => a.left - b.left || b.sold - a.sold);
+  const idle = rows.filter((r) => r.p.stock && !r.sold && r.age >= MIN_HISTORY).sort((a, b) => b.p.stock * b.p.cost - a.p.stock * a.p.cost);
+
+  const lasts = ({ p, left, perDay }) => {
+    if (!p.stock) return html`<span class="tag low">Out of stock</span>`;
+    if (perDay === null) return html`<span class="muted">Too early to tell</span>`;
+    if (!perDay) return html`<span class="tag">No sales</span>`;
+    const text = left < 1 ? 'Less than a day' : left > 365 ? 'Over a year' : `About ${count(left, 'day')}`;
+    return left <= 14 ? html`<span class="tag low">${text}</span>` : text;
+  };
+  return html`
+    <div class="tiles">
+      ${tile('Stock value', cash(sumOf(active, (p) => p.stock * p.cost)), 'What your stock cost you')}
+      ${tile('Worth if all sold', cash(sumOf(products, (p) => p.stock * p.price)), 'Products at full price')}
+      ${tile('Need restocking', low.length.toLocaleString('en-PH'), `${out.length.toLocaleString('en-PH')} out of stock`)}
+      ${tile('Not selling', idle.length.toLocaleString('en-PH'), `${cash(sumOf(idle, (r) => r.p.stock * r.p.cost))} of stock, at cost`)}
+    </div>
+    ${card('How long stock will last', rows.length ? html`<div class="scroll"><table class="stack labelled">
+      <thead><tr><th>Item</th><th class="num">In stock</th><th class="num">Sold</th><th class="num">Sold per week</th><th class="num">Will last</th><th><span hidden>Actions</span></th></tr></thead>
+      <tbody>${rows.map((r) => html`<tr><td class="name"><b>${r.p.name}</b></td>
+        <td class="num" data-label="In stock">${r.p.stock.toLocaleString('en-PH')} ${r.p.unit}</td>
+        <td class="num" data-label="Sold">${r.sold.toLocaleString('en-PH')}</td>
+        <td class="num" data-label="Sold per week">${r.perDay === null ? html`<span class="muted">Not yet</span>` : (r.perDay * 7).toLocaleString('en-PH', { maximumFractionDigits: 1 })}</td>
+        <td class="num" data-label="Will last">${lasts(r)}</td>
+        <td class="actions"><button data-act="stock" data-id="${r.p.id}" aria-label="Restock ${r.p.name}">Restock</button></td></tr>`)}</tbody></table></div>`
+      : hint('Each product will show here with an estimate of when it will run out.'), rows.length > 0 && `Estimated from your average sales (${period}). It needs at least ${MIN_HISTORY} days of sales, and red means 14 days or less. Supplies are not included.`)}
+    <div class="cols">
+      ${card('Stock value by category', bars(groupSum(active, (p) => p.category || 'No category', (p) => p.stock * p.cost), 'See where your money is tied up once items have a cost and stock.'))}
+      ${card(`Not selling, ${period}`, idle.length ? html`<ul class="list">${idle.slice(0, 8).map(({ p }) => html`<li>
+          <span>${p.name}<br><span class="muted small">${p.stock.toLocaleString('en-PH')} ${p.unit} in stock</span></span><span class="num">${cash(p.stock * p.cost)}</span></li>`)}</ul>
+          ${idle.length > 8 && html`<p class="muted small">And ${idle.length - 8} more.</p>`}`
+        : hint('Products in stock with no sales in this period will show here.'))}
+    </div>`;
+}
+
+const TABS = { overview: ['Overview', overviewTab], sales: ['Sales', salesTab], inventory: ['Inventory', inventoryTab] };
+
+async function dashboardView(tabName) {
+  const data = await loadAnalytics();
+  const current = Object.hasOwn(TABS, tabName ?? '') ? tabName : 'overview';
+  return {
+    content: html`
+      <div class="head"><h1>Dashboard</h1><div class="row">
+        <select id="period" aria-label="Period" class="auto">${['7', '14', '30', 'month'].map((v) => html`<option value="${v}" ${dashboard.period === v && html`selected`}>${PERIODS[v][0].toUpperCase() + PERIODS[v].slice(1)}</option>`)}</select>
+        <a class="btn primary" href="#sell">New sale</a></div></div>
+      <nav class="tabs" aria-label="Dashboard">${Object.entries(TABS).map(([key, [label]]) => html`<a href="#dashboard/${key}" ${key === current && html`aria-current="page"`}>${label}</a>`)}</nav>
+      ${!data.active.length && html`<div class="card start"><img src="/mark.png" alt=""><div><h2>Start with your first item</h2>
+        <p>Add what you sell, plus supplies like filament. This page fills in as you record sales.</p></div>
+        <button class="primary" data-act="new-product">Add item</button></div>`}
+      ${TABS[current][1](data)}`,
+    mount() {
+      $('#period').addEventListener('change', async (e) => {
+        dashboard.period = e.target.value;
+        await render();
+        $('#period')?.focus();
+      });
+    },
+  };
+}
+
+/* ---------- New sale ---------- */
+
+async function sellView() {
+  await loadProducts();
+  const sellable = state.products.filter((p) => !p.archived && p.for_sale);
+  if (!sellable.length) {
+    return {
+      content: html`<div class="head"><h1>New sale</h1></div>
+        <div class="card empty"><img src="/mark.png" alt=""><h2>Nothing to sell yet</h2><p>Add an item with a price first.</p>
+        <button class="primary" data-act="new-product">Add item</button></div>`,
+    };
+  }
+  for (const id of state.cart.keys()) if (!sellable.some((p) => p.id === id)) state.cart.delete(id);
+
+  return {
+    content: html`
+      <div class="head"><h1>New sale</h1></div>
+      <div class="sell">
+        <section aria-label="Items">
+          <div class="filters"><label class="grow">Find an item<input type="search" id="find" placeholder="Name, SKU or category" autocomplete="off"></label></div>
+          <div class="products" id="products"></div>
+        </section>
+        <form class="card cart" id="cart">
+          <h2>Current sale</h2>
+          <div id="lines"></div>
+          <div class="two">
+            <label>Payment<select name="payment">${methods().map((m) => html`<option>${m}</option>`)}</select></label>
+            <label>Discount<input name="discount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00"></label>
+          </div>
+          <label><span>Customer <span class="muted">(optional)</span></span><input name="customer" maxlength="120" autocomplete="off"></label>
+          <label><span>Note <span class="muted">(optional)</span></span><input name="note" maxlength="200" autocomplete="off"></label>
+          <div class="sum" id="sum"></div>
+          ${errorBox}
+          <button class="primary big" id="complete">Complete sale</button>
+        </form>
+      </div>`,
+    mount() {
+      const form = $('#cart');
+      const discount = () => toCents(form.elements.discount.value);
+      const subtotal = () => [...state.cart].reduce((sum, [id, qty]) => sum + findProduct(id).price * qty, 0);
+
+      function drawProducts() {
+        const q = $('#find').value.trim().toLowerCase();
+        const shown = sellable.filter((p) => `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q));
+        put($('#products'), shown.length ? shown.map((p) => {
+          const left = p.stock - (state.cart.get(p.id) ?? 0);
+          return html`<button type="button" class="product" data-add="${p.id}" ${left <= 0 && html`disabled`}>
+            <b>${p.name}</b><span class="small muted">${p.stock ? `${left} ${p.unit} left` : 'Out of stock'}</span>
+            <span class="price">${cash(p.price)}</span></button>`;
+        }) : html`<p class="muted">No items match your search.</p>`);
+      }
+      function drawTotals() {
+        const sub = subtotal();
+        const off = discount();
+        put($('#sum'), html`
+          ${off > 0 && html`<div><span>Subtotal</span><span class="num">${cash(sub)}</span></div><div><span>Discount</span><span class="num">−${cash(off)}</span></div>`}
+          <div class="total"><span>Total</span><span class="num">${cash(Math.max(0, sub - off))}</span></div>`);
+        $('#complete').disabled = !state.cart.size;
+      }
+      function drawLines() {
+        put($('#lines'), state.cart.size ? [...state.cart].map(([id, qty]) => {
+          const p = findProduct(id);
+          return html`<div class="line"><b>${p.name}</b><span class="num">${cash(p.price * qty)}</span>
+            <span class="qty"><button type="button" data-step="-1" data-id="${id}" aria-label="One less ${p.name}">−</button>
+            <input type="number" min="1" max="${p.stock}" step="1" value="${qty}" data-qty="${id}" aria-label="Quantity of ${p.name}">
+            <button type="button" data-step="1" data-id="${id}" aria-label="One more ${p.name}" ${qty >= p.stock && html`disabled`}>+</button></span>
+            <button type="button" class="link" data-drop="${id}" aria-label="Remove ${p.name}">Remove</button></div>`;
+        }) : html`<p class="muted">Choose items to add them here.</p>`);
+      }
+      const draw = () => { drawProducts(); drawLines(); drawTotals(); };
+      function setQty(id, qty) {
+        const max = findProduct(id).stock;
+        if (qty > max) toast(`Only ${max} ${findProduct(id).unit} in stock.`);
+        const next = Math.min(Math.floor(qty) || 0, max);
+        if (next > 0) state.cart.set(id, next); else state.cart.delete(id);
+        state.saleRef = null;
+        draw();
+      }
+
+      $('#find').addEventListener('input', drawProducts);
+      $('#products').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-add]');
+        if (!b) return;
+        const id = Number(b.dataset.add);
+        setQty(id, (state.cart.get(id) ?? 0) + 1);
+        $(`[data-add="${id}"]`)?.focus();
+      });
+      form.addEventListener('click', (e) => {
+        const step = e.target.closest('[data-step]');
+        const drop = e.target.closest('[data-drop]');
+        if (step) {
+          const id = Number(step.dataset.id);
+          setQty(id, (state.cart.get(id) ?? 0) + Number(step.dataset.step));
+          $(`[data-step="${step.dataset.step}"][data-id="${id}"]`)?.focus();
+        }
+        if (drop) setQty(Number(drop.dataset.drop), 0);
+      });
+      form.addEventListener('change', (e) => {
+        if (e.target.dataset.qty) setQty(Number(e.target.dataset.qty), Number(e.target.value));
+      });
+      form.elements.discount.addEventListener('input', () => { state.saleRef = null; drawTotals(); });
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!state.cart.size) return;
+        submit(form, $('#complete'), async () => {
+          if (discount() > subtotal()) throw new Error('The discount is larger than the sale.');
+          state.saleRef ??= [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+          const f = form.elements;
+          let sale;
+          try {
+            sale = await api('POST', '/api/sales', {
+              ref: state.saleRef, payment: f.payment.value, customer: f.customer.value, note: f.note.value,
+              discount: discount(), expected_total: subtotal() - discount(),
+              items: [...state.cart].map(([product_id, qty]) => ({ product_id, qty })),
+            });
+          } catch (err) {
+            if (!form.isConnected) throw err; // signed out: the sign-in page is showing
+            // Stock or prices may have changed in another window: show the current ones.
+            await loadProducts().catch(() => {});
+            const fresh = state.products.filter((p) => !p.archived && p.for_sale);
+            sellable.splice(0, sellable.length, ...fresh);
+            for (const id of state.cart.keys()) if (!fresh.some((p) => p.id === id)) state.cart.delete(id);
+            draw();
+            throw err;
+          }
+          state.cart.clear();
+          state.saleRef = null;
+          await render();
+          showReceipt(sale, 'Sale complete');
+        }).then(() => { if ($('#complete')) $('#complete').disabled = !state.cart.size; });
+      });
+      draw();
+    },
+  };
+}
+
+function showReceipt(sale, title) {
+  openDialog(html`
+    <div class="receipt">
+      <header><img src="/logo.png" alt="3DHatch">
+        ${state.settings.shopName !== '3DHatch' && html`<p><b>${state.settings.shopName}</b></p>`}
+        <p class="muted small">Sale ${saleNo(sale.id)} · ${when(sale.created_at)}</p>
+        ${sale.voided_at ? html`<span class="tag low">Voided</span>` : title && html`<span class="tag ok foot-tag">${title}</span>`}
+      </header>
+      <table class="lines"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Total</th></tr></thead>
+        <tbody>${sale.items.map((i) => html`<tr><td>${i.name}</td><td class="num">${i.qty}</td><td class="num">${cash(i.price)}</td><td class="num">${cash(i.qty * i.price)}</td></tr>`)}</tbody></table>
+      <div class="sum">
+        ${sale.discount > 0 && html`<div><span>Subtotal</span><span>${cash(sale.subtotal)}</span></div><div><span>Discount</span><span>−${cash(sale.discount)}</span></div>`}
+        <div class="total"><span>Total</span><span>${cash(sale.total)}</span></div>
+        <div><span class="muted">Paid by</span><span>${sale.payment}</span></div>
+        ${sale.customer && html`<div><span class="muted">Customer</span><span>${sale.customer}</span></div>`}
+        ${sale.note && html`<div><span class="muted">Note</span><span>${sale.note}</span></div>`}
+      </div>
+      ${state.settings.receiptNote && html`<p class="muted" style="text-align:center">${state.settings.receiptNote}</p>`}
+      <div class="foot">
+        ${!sale.voided_at && html`<button class="danger left" data-act="void" data-id="${sale.id}">Void sale</button>`}
+        <button data-act="print">Print</button><button class="primary" data-close autofocus>Done</button>
+      </div>
+    </div>`);
+}
+
+/* ---------- Inventory ---------- */
+
+const inventoryFilter = { q: '', show: 'all' };
+
+async function inventoryView() {
+  await loadProducts();
+  const active = state.products.filter((p) => !p.archived);
+  const head = html`<div class="head"><h1>Inventory</h1><div class="row">
+    ${active.length > 0 && html`<a class="btn" href="/export/inventory.csv">Export CSV</a>`}
+    <button class="primary" data-act="new-product">Add item</button></div></div>`;
+  if (!state.products.length) {
+    return { content: html`${head}<div class="card empty"><img src="/mark.png" alt=""><h2>No items yet</h2><p>Add the prints you sell, and supplies like filament and packaging.</p></div>` };
+  }
+  return {
+    content: html`${head}
+      <div class="filters">
+        <label class="grow">Search<input type="search" id="q" value="${inventoryFilter.q}" placeholder="Name, SKU or category" autocomplete="off"></label>
+        <label>Show<select id="show">${[['all', 'All items'], ['low', 'Low stock'], ['sale', 'Products for sale'], ['supply', 'Supplies'], ['archived', 'Removed items']]
+          .map(([v, l]) => html`<option value="${v}" ${inventoryFilter.show === v && html`selected`}>${l}</option>`)}</select></label>
+      </div>
+      <div class="table" id="items"></div>`,
+    mount() {
+      const draw = () => {
+        const { show } = inventoryFilter;
+        const q = inventoryFilter.q.trim().toLowerCase();
+        const rows = state.products.filter((p) => (show === 'archived' ? p.archived : !p.archived)
+          && (show !== 'low' || isLow(p)) && (show !== 'sale' || p.for_sale) && (show !== 'supply' || !p.for_sale)
+          && `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q));
+        put($('#items'), rows.length ? html`<table class="stack">
+          <thead><tr><th>Item</th><th>Category</th><th class="num">Stock</th><th class="num">Cost</th><th class="num">Price</th><th><span hidden>Actions</span></th></tr></thead>
+          <tbody>${rows.map((p) => html`<tr>
+            <td class="name"><b>${p.name}</b>${p.sku && html`<br><span class="muted small">${p.sku}</span>`}</td>
+            <td class="wide-only">${p.category || html`<span class="muted">None</span>`}</td>
+            <td class="num stock">${!p.archived && isLow(p) && html`<span class="tag low">${p.stock ? 'Low' : 'Out'}</span> `}${p.stock.toLocaleString('en-PH')} ${p.unit}</td>
+            <td class="num wide-only">${cash(p.cost)}</td>
+            <td class="num">${p.for_sale ? cash(p.price) : html`<span class="tag">Supply</span>`}</td>
+            <td class="actions">${p.archived
+              ? html`<button data-act="restore" data-id="${p.id}" aria-label="Restore ${p.name}">Restore</button>`
+              : html`<button data-act="stock" data-id="${p.id}" aria-label="Change stock of ${p.name}">Stock</button>
+                <button data-act="edit-product" data-id="${p.id}" aria-label="Edit ${p.name}">Edit</button>`}</td>
+          </tr>`)}</tbody></table>` : html`<p class="empty">No items match.</p>`);
+      };
+      $('#q').addEventListener('input', (e) => { inventoryFilter.q = e.target.value; draw(); });
+      $('#show').addEventListener('change', (e) => { inventoryFilter.show = e.target.value; draw(); });
+      draw();
+    },
+  };
+}
+
+function productDialog(p) {
+  const categories = [...new Set(state.products.map((x) => x.category).filter(Boolean))].sort();
+  const v = p ?? { name: '', sku: '', category: '', unit: 'pcs', for_sale: 1, cost: 0, price: 0, low_stock: 3 };
+  openDialog(html`
+    <form class="form" id="product-form">
+      <h2 style="margin:0">${p ? 'Edit item' : 'Add item'}</h2>
+      <label>Name<input name="name" value="${v.name}" required maxlength="200" autocomplete="off" autofocus></label>
+      <label class="check"><input type="checkbox" name="for_sale" ${v.for_sale ? html`checked` : ''}>
+        <span>I sell this item <span class="muted">(untick for supplies like filament)</span></span></label>
+      <div class="two">
+        <label><span data-cost-label></span><input name="cost" type="number" min="0" max="10000000" step="0.01" inputmode="decimal" value="${p ? fromCents(v.cost) : ''}" placeholder="0.00"></label>
+        <label data-price>Selling price<input name="price" type="number" min="0" max="10000000" step="0.01" inputmode="decimal" value="${p && v.for_sale ? fromCents(v.price) : ''}" placeholder="0.00"></label>
+      </div>
+      <div class="two">
+        ${!p && html`<label>Stock on hand<input name="stock" type="number" min="0" step="1" inputmode="numeric" placeholder="0"></label>`}
+        <label>Warn me when stock reaches<input name="low_stock" type="number" min="0" step="1" inputmode="numeric" value="${v.low_stock}" required></label>
+      </div>
+      <div class="two">
+        <label>Category<input name="category" value="${v.category}" maxlength="60" list="categories" autocomplete="off"></label>
+        <label>Unit<input name="unit" value="${v.unit}" maxlength="20" list="units" autocomplete="off"></label>
+      </div>
+      <label><span>SKU <span class="muted">(optional)</span></span><input name="sku" value="${v.sku}" maxlength="60" autocomplete="off"></label>
+      <datalist id="categories">${categories.map((c) => html`<option value="${c}">`)}</datalist>
+      <datalist id="units">${['pcs', 'set', 'pack', 'spool', 'g', 'ml'].map((u) => html`<option value="${u}">`)}</datalist>
+      ${errorBox}
+      <div class="foot">
+        ${p && html`<button type="button" class="danger left" data-act="archive" data-id="${p.id}">Remove</button>`}
+        <button type="button" data-close>Cancel</button><button class="primary" type="submit">${p ? 'Save changes' : 'Add item'}</button>
+      </div>
+    </form>`);
+  const form = $('#product-form');
+  const f = form.elements;
+  const sync = () => {
+    $('[data-price]', form).hidden = !f.for_sale.checked;
+    f.price.required = f.for_sale.checked;
+    $('[data-cost-label]', form).textContent = f.for_sale.checked ? 'Cost to make' : 'Cost per unit';
+  };
+  f.for_sale.addEventListener('change', sync);
+  sync();
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, e.submitter ?? $('[type=submit]', form), async () => {
+      const body = {
+        name: f.name.value, sku: f.sku.value, category: f.category.value, unit: f.unit.value, for_sale: f.for_sale.checked,
+        cost: toCents(f.cost.value), price: f.for_sale.checked ? toCents(f.price.value) : 0, low_stock: Number(f.low_stock.value),
+      };
+      if (p) await api('PUT', `/api/products/${p.id}`, body);
+      else await api('POST', '/api/products', { ...body, stock: Number(f.stock.value) });
+      dialog.close();
+      await render();
+      toast(p ? 'Changes saved' : 'Item added');
+    });
+  });
+}
+
+async function stockDialog(p) {
+  const history = await api('GET', `/api/products/${p.id}/movements`);
+  openDialog(html`
+    <form class="form" id="stock-form">
+      <div><h2 style="margin:0">${p.name}</h2><p class="muted">${p.stock.toLocaleString('en-PH')} ${p.unit} in stock</p></div>
+      <div class="two">
+        <label>What happened<select name="mode"><option value="add">New stock added</option><option value="remove">Used or damaged</option><option value="count">Counted the stock</option></select></label>
+        <label><span data-qty-label></span><input name="qty" type="number" step="1" inputmode="numeric" required autofocus></label>
+      </div>
+      <label><span>Note <span class="muted">(optional)</span></span><input name="note" maxlength="200" autocomplete="off"></label>
+      <p>New stock: <b data-result></b></p>
+      ${errorBox}
+      <div class="foot"><button type="button" data-close>Cancel</button><button class="primary" type="submit">Save stock</button></div>
+      <details><summary>Stock history</summary>
+        ${history.length ? html`<ul class="list">${history.map((m) => html`<li>
+          <span>${m.reason}${m.sale_id && ` ${saleNo(m.sale_id)}`}${m.note && html` <span class="muted">(${m.note})</span>`}<br><span class="muted small">${when(m.created_at)}</span></span>
+          <span class="num"><b>${m.change > 0 ? '+' : '−'}${Math.abs(m.change).toLocaleString('en-PH')}</b><br><span class="muted small">${m.balance.toLocaleString('en-PH')} left</span></span></li>`)}</ul>`
+          : html`<p class="muted">No changes yet.</p>`}
+      </details>
+    </form>`);
+  const form = $('#stock-form');
+  const f = form.elements;
+  const sync = () => {
+    const counting = f.mode.value === 'count';
+    f.qty.min = counting ? 0 : 1;
+    if (f.mode.value === 'remove') f.qty.max = p.stock; else f.qty.removeAttribute('max');
+    $('[data-qty-label]', form).textContent = counting ? `Counted (${p.unit})` : `Quantity (${p.unit})`;
+    const qty = Number(f.qty.value);
+    const next = f.qty.value === '' ? p.stock : { add: p.stock + qty, remove: p.stock - qty, count: qty }[f.mode.value];
+    $('[data-result]', form).textContent = `${next.toLocaleString('en-PH')} ${p.unit}`;
+  };
+  form.addEventListener('input', sync);
+  sync();
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, $('[type=submit]', form), async () => {
+      await api('POST', `/api/products/${p.id}/stock`, { mode: f.mode.value, qty: Number(f.qty.value), note: f.note.value });
+      dialog.close();
+      await render();
+      toast('Stock updated');
+    });
+  });
+}
+
+/* ---------- Sales ---------- */
+
+const salesFilter = { range: '30', from: '', to: '', q: '' };
+
+function rangeDates() {
+  const now = new Date();
+  const back = (n) => dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - n));
+  switch (salesFilter.range) {
+    case 'today': return { from: back(0), to: back(0) };
+    case '7': return { from: back(6), to: back(0) };
+    case '30': return { from: back(29), to: back(0) };
+    case 'month': return { from: `${dayKey(now).slice(0, 7)}-01`, to: back(0) };
+    case 'custom': return { from: salesFilter.from, to: salesFilter.to };
+    default: return { from: '', to: '' };
+  }
+}
+
+async function salesView() {
+  return {
+    content: html`
+      <div class="head"><h1>Sales</h1><div class="row"><a class="btn" id="export">Export CSV</a><a class="btn primary" href="#sell">New sale</a></div></div>
+      <div class="filters">
+        <label>Period<select id="range">${[['today', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['month', 'This month'], ['all', 'All time'], ['custom', 'Custom dates']]
+          .map(([v, l]) => html`<option value="${v}" ${salesFilter.range === v && html`selected`}>${l}</option>`)}</select></label>
+        <label data-custom>From<input type="date" id="from" value="${salesFilter.from}"></label>
+        <label data-custom>To<input type="date" id="to" value="${salesFilter.to}"></label>
+        <label class="grow">Search<input type="search" id="q" value="${salesFilter.q}" placeholder="Customer, item or sale number" autocomplete="off"></label>
+      </div>
+      <p id="summary" style="margin-bottom:12px"></p>
+      <div class="table" id="sales"></div>`,
+    async mount() {
+      let request = 0;
+      const load = async () => {
+        const mine = ++request;
+        const query = new URLSearchParams({ ...rangeDates(), q: salesFilter.q });
+        for (const el of document.querySelectorAll('[data-custom]')) el.hidden = salesFilter.range !== 'custom';
+        $('#export').href = `/export/sales.csv?${query}`;
+        const rows = await api('GET', `/api/sales?${query}`);
+        if (mine !== request || !$('#sales')) return; // a newer search has started
+        const valid = rows.filter((s) => !s.voided_at);
+        const total = valid.reduce((sum, s) => sum + s.total, 0);
+        const profit = valid.reduce((sum, s) => sum + s.total - s.cost, 0);
+        put($('#summary'), html`<b>${cash(total)}</b> from ${count(valid.length, 'sale')}, <b>${cash(profit)}</b> profit`);
+        put($('#sales'), rows.length ? html`<table class="stack">
+          <thead><tr><th>Sale</th><th>Date</th><th>Items</th><th>Customer</th><th>Payment</th><th class="num">Total</th><th><span hidden>Actions</span></th></tr></thead>
+          <tbody>${rows.map((s) => html`<tr class="${s.voided_at ? 'voided' : ''}">
+            <td class="sale-no">${saleNo(s.id)}${s.voided_at && html`<br> <span class="tag">Voided</span>`}</td><td>${when(s.created_at)}</td>
+            <td class="name">${s.items.map((i) => `${i.qty} × ${i.name}`).join(', ')}</td>
+            <td>${s.customer}</td><td>${s.payment}</td><td class="num amount">${cash(s.total)}</td>
+            <td class="actions"><button data-act="view-sale" data-id="${s.id}" aria-label="View sale ${saleNo(s.id)}">View</button></td></tr>`)}</tbody></table>`
+          : html`<p class="empty">No sales found for this period or search.</p>`);
+        state.sales = rows;
+      };
+      const reload = () => load().catch((err) => toast(err.message));
+      $('#range').addEventListener('change', (e) => {
+        if (e.target.value === 'custom' && !salesFilter.from) {
+          Object.assign(salesFilter, rangeDates());
+          $('#from').value = salesFilter.from;
+          $('#to').value = salesFilter.to;
+        }
+        salesFilter.range = e.target.value;
+        reload();
+      });
+      for (const key of ['from', 'to']) $(`#${key}`).addEventListener('change', (e) => { salesFilter[key] = e.target.value; reload(); });
+      let timer;
+      $('#q').addEventListener('input', (e) => { salesFilter.q = e.target.value; clearTimeout(timer); timer = setTimeout(reload, 200); });
+      await load();
+    },
+  };
+}
+
+/* ---------- Settings ---------- */
+
+async function settingsView() {
+  const s = state.settings;
+  return {
+    content: html`
+      <div class="head"><h1>Settings</h1></div>
+      <div class="cols" style="margin:0;align-items:start">
+        <form class="card form" id="settings-form">
+          <h2 style="margin:0">Shop</h2>
+          <label>Shop name<input name="shopName" value="${s.shopName}" required maxlength="80"></label>
+          <label>Currency<select name="currency">${[['PHP', 'Philippine peso (₱)'], ['USD', 'US dollar ($)'], ['EUR', 'Euro (€)'], ['GBP', 'British pound (£)'], ['AUD', 'Australian dollar ($)'], ['CAD', 'Canadian dollar ($)'], ['SGD', 'Singapore dollar ($)']]
+            .map(([v, l]) => html`<option value="${v}" ${s.currency === v && html`selected`}>${l}</option>`)}</select>
+            <span class="muted">Changes the symbol only. Amounts are not converted.</span></label>
+          <label>Payment methods<input name="paymentMethods" value="${s.paymentMethods}" required maxlength="300"><span class="muted">Separate with commas.</span></label>
+          <label>Receipt message<input name="receiptNote" value="${s.receiptNote}" maxlength="300"></label>
+          ${errorBox}
+          <div class="foot"><button class="primary" type="submit">Save settings</button></div>
+        </form>
+        <div class="form">
+        <form class="card form" id="password-form">
+          <h2 style="margin:0">Account</h2>
+          <p>Signed in as <b>${state.username}</b></p>
+          <input type="text" name="username" value="${state.username}" autocomplete="username" hidden>
+          ${passwordField('Current password', 'current', 'current-password')}
+          ${passwordField('New password', 'password', 'new-password', 'At least 8 characters. Other devices will be signed out.')}
+          ${errorBox}
+          <div class="foot"><button type="button" class="left" data-act="sign-out">Sign out</button><button class="primary" type="submit">Change password</button></div>
+        </form>
+        <section class="card form">
+          <h2 style="margin:0">Backup</h2>
+          <p>Your records are saved on this computer only. Download a backup regularly and keep it somewhere else, such as a USB drive or cloud folder.</p>
+          <div><a class="btn" href="/export/backup.db">Download backup</a></div>
+        </section>
+        </div>
+      </div>`,
+    mount() {
+      const form = $('#settings-form');
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        submit(form, $('[type=submit]', form), async () => {
+          state.settings = await api('PUT', '/api/settings', Object.fromEntries(new FormData(form)));
+          await render();
+          toast('Settings saved');
+        });
+      });
+      const account = $('#password-form');
+      account.addEventListener('submit', (e) => {
+        e.preventDefault();
+        submit(account, $('[type=submit]', account), async () => {
+          await api('POST', '/api/password', { current: account.elements.current.value, password: account.elements.password.value });
+          account.reset();
+          toast('Password changed');
+        });
+      });
+    },
+  };
+}
+
+/* ---------- Sign in ---------- */
+
+function passwordField(label, name, autocomplete, note) {
+  return html`<div class="form" style="gap:5px"><label for="pw-${name}">${label}</label>
+    <div class="password"><input id="pw-${name}" name="${name}" type="password" required maxlength="200" autocomplete="${autocomplete}" ${autocomplete === 'new-password' && html`minlength="8"`}>
+    <button type="button" data-act="show-password" data-for="pw-${name}" aria-pressed="false" aria-label="Show ${label.toLowerCase()}">Show</button></div>
+    ${note && html`<span class="muted small">${note}</span>`}</div>`;
+}
+
+function signInPage(message, setup = false) {
+  renderId += 1; // stop any page that is still loading from replacing this one
+  if (dialog.open) dialog.close();
+  if ($('#auth')) return;
+  document.body.classList.add('signed-out');
+  put(main, html`<form class="card form auth" id="auth">
+    <img src="/logo.png" alt="3DHatch">
+    <h1>${setup ? 'Create your login' : 'Sign in'}</h1>
+    ${(message || setup) && html`<p class="muted intro">${message || 'You will use this to open 3DHatch from now on.'}</p>`}
+    <label>Username<input name="username" required minlength="${setup ? 3 : 1}" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus></label>
+    ${passwordField('Password', 'password', setup ? 'new-password' : 'current-password', setup && 'At least 8 characters.')}
+    <label class="check"><input type="checkbox" name="remember"><span>Remember me<br><span class="muted">Stay signed in on this device for 30 days. Leave unticked on a shared device.</span></span></label>
+    ${errorBox}
+    <button class="primary big" type="submit">${setup ? 'Create login' : 'Sign in'}</button>
+    ${!setup && html`<details><summary>Forgot your password?</summary><p class="small">On the computer that runs 3DHatch, open a terminal in the app's folder and run <b>npm run reset-login</b>. Then reload this page there to create a new login. Your items and sales are kept.</p></details>`}
+  </form>`);
+  const form = $('#auth');
+  const f = form.elements;
+  f.username.focus();
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, $('[type=submit]', form), async () => {
+      const { username } = await api('POST', setup ? '/api/setup' : '/api/login', {
+        username: f.username.value, password: f.password.value, remember: f.remember.checked,
+      });
+      await signedIn(username);
+    });
+  });
+}
+
+async function signedIn(username) {
+  state.username = username;
+  $('#who').textContent = username;
+  put(main, '');
+  document.body.classList.remove('signed-out');
+  await render();
+}
+
+async function start() {
+  try {
+    const { username, setupNeeded } = await api('GET', '/api/session');
+    if (username) await signedIn(username); else signInPage('', setupNeeded);
+  } catch (err) {
+    put(main, html`<div class="card empty"><h2>3DHatch could not open</h2><p>${err.message}</p>
+      <p>If the app was just updated, stop it and start it again.</p><button data-act="restart">Try again</button></div>`);
+  }
+}
+
+/* ---------- Shared actions and routing ---------- */
+
+function confirmDialog({ title, body, yes, action }) {
+  openDialog(html`<div class="form"><h2 style="margin:0">${title}</h2><p>${body}</p>${errorBox}
+    <div class="foot"><button data-close autofocus>Cancel</button><button class="danger" data-yes>${yes}</button></div></div>`);
+  $('[data-yes]', dialog).addEventListener('click', (e) => submit(dialog, e.target, action));
+}
+
+const actions = {
+  'new-product': () => productDialog(),
+  'edit-product': (id) => productDialog(findProduct(id)),
+  stock: (id) => stockDialog(findProduct(id)),
+  print: () => window.print(),
+  restart: () => start(),
+  'sign-out': async () => { await api('POST', '/api/logout', {}); location.reload(); },
+  'show-password': (_, button) => {
+    const input = document.getElementById(button.dataset.for);
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    button.textContent = show ? 'Hide' : 'Show';
+    button.setAttribute('aria-pressed', show);
+  },
+  'view-sale': (id) => showReceipt(state.sales.find((s) => s.id === id)),
+  void: (id) => confirmDialog({
+    title: `Void sale ${saleNo(id)}?`, yes: 'Void sale',
+    body: 'The items go back into stock and the sale no longer counts in your totals. This cannot be undone.',
+    action: async () => { await api('POST', `/api/sales/${id}/void`, {}); dialog.close(); await render(); toast('Sale voided and stock returned'); },
+  }),
+  archive: (id) => confirmDialog({
+    title: `Remove ${findProduct(id).name}?`, yes: 'Remove item',
+    body: 'It will no longer appear in your inventory or in new sales. Past sales are kept, and you can restore it under Removed items.',
+    action: async () => { await api('POST', `/api/products/${id}/archive`, { archived: true }); dialog.close(); await render(); toast('Item removed'); },
+  }),
+  restore: async (id) => { await api('POST', `/api/products/${id}/archive`, { archived: false }); await render(); toast('Item restored'); },
+};
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  try { await actions[el.dataset.act](Number(el.dataset.id), el); } catch (err) { toast(err.message); }
+});
+
+const views = { dashboard: dashboardView, sell: sellView, inventory: inventoryView, sales: salesView, settings: settingsView };
+let renderId = 0;
+async function render() {
+  const mine = ++renderId;
+  const [page, tab] = location.hash.slice(1).split('/');
+  const name = Object.hasOwn(views, page) ? page : 'dashboard';
+  for (const a of document.querySelectorAll('.side nav a')) {
+    if (a.hash === `#${name}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  try {
+    if (!state.settings.currency) state.settings = await api('GET', '/api/settings');
+    const view = await views[name](tab);
+    if (mine !== renderId) return; // the user has moved to another page
+    put(main, view.content);
+    await view.mount?.();
+  } catch (err) {
+    if (mine !== renderId) return;
+    put(main, html`<div class="card empty"><h2>Could not load this page</h2><p>${err.message}</p><button data-act="retry">Try again</button></div>`);
+  }
+}
+actions.retry = render;
+window.addEventListener('hashchange', async () => {
+  if ($('#auth')) return;
+  if (dialog.open) dialog.close();
+  await render();
+  window.scrollTo(0, 0);
+  main.focus({ preventScroll: true });
+});
+start();
