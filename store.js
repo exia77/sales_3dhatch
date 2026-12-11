@@ -1,7 +1,7 @@
 'use strict';
-// All reads and writes to the SQLite file live here.
+// All the rules for items, stock and sales live here.
 // Money is stored as whole centavos/cents so totals never pick up rounding errors.
-const { DatabaseSync } = require('node:sqlite');
+const { openFile } = require('./db');
 const { createAuth } = require('./auth');
 const { AppError } = require('./errors');
 
@@ -14,10 +14,13 @@ const DEFAULT_SETTINGS = {
 const CURRENCIES = ['PHP', 'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'SGD'];
 const MAX_INT = 1_000_000_000;
 
-function localDay(date = new Date()) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
-}
+// Online servers run on UTC, so the shop's time zone decides which day a sale belongs to.
+// On your own computer SHOP_TIMEZONE is not set, and the computer's time zone is used.
+const timeZone = () => process.env.SHOP_TIMEZONE || undefined;
+const localDay = (date = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: timeZone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+const localTime = (date) =>
+  new Intl.DateTimeFormat('en-GB', { timeZone: timeZone(), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date);
 
 function text(value, label, { max = 200, required = false } = {}) {
   const s = value == null ? '' : String(value).trim();
@@ -46,11 +49,7 @@ function day(value, label) {
   return value;
 }
 
-function openStore(file, { now = () => new Date() } = {}) {
-  const db = new DatabaseSync(file);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
+const SCHEMA = `
     CREATE TABLE IF NOT EXISTS products (
       id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
@@ -104,20 +103,18 @@ function openStore(file, { now = () => new Date() } = {}) {
     );
     CREATE INDEX IF NOT EXISTS movements_product ON movements (product_id);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  `);
+`;
+// In an order that keeps every reference valid while copying.
+const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'movements'];
 
-  const all = (sql, ...args) => db.prepare(sql).all(...args);
-  const get = (sql, ...args) => db.prepare(sql).get(...args);
-  const run = (sql, ...args) => db.prepare(sql).run(...args);
+async function openStore(db, { now = () => new Date() } = {}) {
+  await db.script(SCHEMA);
+  const auth = await createAuth(db, { now });
 
-  function tx(fn) {
-    db.exec('BEGIN IMMEDIATE');
+  async function tx(fn) {
     try {
-      const result = fn();
-      db.exec('COMMIT');
-      return result;
+      return await db.tx(fn);
     } catch (err) {
-      db.exec('ROLLBACK');
       if (/UNIQUE constraint failed.*(sku|products_sku)/.test(err.message)) {
         throw new AppError(409, 'Another item already uses that SKU.');
       }
@@ -125,19 +122,18 @@ function openStore(file, { now = () => new Date() } = {}) {
     }
   }
 
-  function product(id) {
-    const row = get('SELECT * FROM products WHERE id = ?', id);
+  async function product(q, id) {
+    const row = await q.get('SELECT * FROM products WHERE id = ?', id);
     if (!row) throw new AppError(404, 'That item no longer exists.');
     return row;
   }
 
-  function move(productId, change, reason, { note = '', saleId = null } = {}) {
-    const balance = product(productId).stock + change;
-    run('UPDATE products SET stock = ? WHERE id = ?', balance, productId);
-    run(
+  async function move(q, productId, change, reason, { note = '', saleId = null } = {}) {
+    const { stock } = await q.get('UPDATE products SET stock = stock + ? WHERE id = ? RETURNING stock', change, productId);
+    await q.run(
       `INSERT INTO movements (product_id, created_at, change, balance, reason, note, sale_id)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      productId, now().toISOString(), change, balance, reason, note, saleId,
+      productId, now().toISOString(), change, stock, reason, note, saleId,
     );
   }
 
@@ -155,31 +151,47 @@ function openStore(file, { now = () => new Date() } = {}) {
     ];
   }
 
-  function settings() {
-    const saved = Object.fromEntries(all('SELECT key, value FROM settings').map((r) => [r.key, r.value]));
+  async function settings() {
+    const saved = Object.fromEntries((await db.all('SELECT key, value FROM settings')).map((r) => [r.key, r.value]));
     return { ...DEFAULT_SETTINGS, ...saved };
   }
 
-  function sale(id) {
-    const row = get('SELECT * FROM sales WHERE id = ?', id);
+  async function sale(q, id) {
+    const row = await q.get('SELECT * FROM sales WHERE id = ?', id);
     if (!row) throw new AppError(404, 'That sale does not exist.');
-    return { ...row, items: all('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id', id) };
+    return { ...row, items: await q.all('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id', id) };
   }
 
   return {
-    close: () => db.close(),
-    auth: createAuth(db, { now }),
-    backupTo(path) {
-      run('VACUUM INTO ?', path);
-      // Restoring a backup should not bring old sign-ins back.
-      const copy = new DatabaseSync(path);
-      copy.exec('DELETE FROM sessions; VACUUM');
-      copy.close();
-    },
+    auth,
     settings,
-    sale,
+    sale: (id) => sale(db, id),
+    close: () => db.close(),
 
-    saveSettings(input) {
+    // Writes the records to a new SQLite file. The login is left out, because backups get stored in other places.
+    async backupTo(file) {
+      const tables = await db.tx(async (q) => {
+        const copied = [];
+        for (const table of RECORD_TABLES) copied.push([table, await q.all(`SELECT * FROM ${table}`)]);
+        return copied;
+      });
+      const copy = openFile(file);
+      try {
+        await copy.script(SCHEMA);
+        await copy.tx(async (q) => {
+          for (const [table, rows] of tables) {
+            for (const row of rows) {
+              const columns = Object.keys(row);
+              await q.run(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, ...Object.values(row));
+            }
+          }
+        });
+      } finally {
+        await copy.close();
+      }
+    },
+
+    async saveSettings(input) {
       const methods = text(input.paymentMethods, 'Payment methods', { required: true, max: 300 })
         .split(',').map((m) => m.trim()).filter(Boolean);
       if (!methods.length) throw new AppError(400, 'Add at least one payment method.');
@@ -190,84 +202,82 @@ function openStore(file, { now = () => new Date() } = {}) {
         paymentMethods: [...new Set(methods)].join(', '),
         receiptNote: text(input.receiptNote, 'Receipt message', { max: 300 }),
       };
-      tx(() => {
+      await tx(async (q) => {
         for (const [key, value] of Object.entries(next)) {
-          run('INSERT INTO settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, value);
+          await q.run('INSERT INTO settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, value);
         }
       });
       return settings();
     },
 
-    products: () => all('SELECT * FROM products ORDER BY name COLLATE NOCASE'),
+    products: () => db.all('SELECT * FROM products ORDER BY name COLLATE NOCASE'),
 
-    createProduct(input) {
+    async createProduct(input) {
       const fields = productFields(input);
       const opening = int(input.stock ?? 0, 'Opening stock');
-      return tx(() => {
-        const { lastInsertRowid } = run(
+      return tx(async (q) => {
+        const { id } = await q.run(
           `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ...fields, now().toISOString(),
         );
-        const id = Number(lastInsertRowid);
-        if (opening) move(id, opening, 'Opening stock');
-        return product(id);
+        if (opening) await move(q, id, opening, 'Opening stock');
+        return product(q, id);
       });
     },
 
-    updateProduct(id, input) {
+    async updateProduct(id, input) {
       const fields = productFields(input);
-      return tx(() => {
-        product(id);
-        run(
+      return tx(async (q) => {
+        await product(q, id);
+        await q.run(
           `UPDATE products SET name = ?, sku = ?, category = ?, unit = ?, for_sale = ?, cost = ?, price = ?, low_stock = ?
            WHERE id = ?`,
           ...fields, id,
         );
-        return product(id);
+        return product(q, id);
       });
     },
 
-    setArchived(id, archived) {
-      return tx(() => {
-        product(id);
-        run('UPDATE products SET archived = ? WHERE id = ?', archived ? 1 : 0, id);
-        return product(id);
-      });
-    },
+    setArchived: (id, archived) => tx(async (q) => {
+      await product(q, id);
+      await q.run('UPDATE products SET archived = ? WHERE id = ?', archived ? 1 : 0, id);
+      return product(q, id);
+    }),
 
-    changeStock(id, input) {
+    async changeStock(id, input) {
       const note = text(input.note, 'Note');
-      return tx(() => {
-        const current = product(id);
+      return tx(async (q) => {
+        const current = await product(q, id);
         if (input.mode === 'add') {
-          move(id, int(input.qty, 'Quantity', { min: 1 }), 'Restock', { note });
+          await move(q, id, int(input.qty, 'Quantity', { min: 1 }), 'Restock', { note });
         } else if (input.mode === 'remove') {
           const qty = int(input.qty, 'Quantity', { min: 1 });
           if (qty > current.stock) throw new AppError(409, `Only ${current.stock} ${current.unit} in stock.`);
-          move(id, -qty, 'Used or damaged', { note });
+          await move(q, id, -qty, 'Used or damaged', { note });
         } else if (input.mode === 'count') {
           const counted = int(input.qty, 'Counted stock');
-          if (counted !== current.stock) move(id, counted - current.stock, 'Stock count', { note });
+          if (counted !== current.stock) await move(q, id, counted - current.stock, 'Stock count', { note });
         } else {
           throw new AppError(400, 'Choose how to change the stock.');
         }
-        return product(id);
+        return product(q, id);
       });
     },
 
-    movements(id) {
-      product(id);
-      return all('SELECT * FROM movements WHERE product_id = ? ORDER BY id DESC LIMIT 100', id);
+    async movements(id) {
+      await product(db, id);
+      return db.all('SELECT * FROM movements WHERE product_id = ? ORDER BY id DESC LIMIT 100', id);
     },
 
-    createSale(input) {
+    async createSale(input) {
       const ref = text(input.ref, 'Reference', { max: 80 }) || null;
       const customer = text(input.customer, 'Customer', { max: 120 });
       const note = text(input.note, 'Note');
       const payment = text(input.payment, 'Payment method', { required: true, max: 60 });
       const discount = money(input.discount ?? 0, 'Discount');
       if (!Array.isArray(input.items) || !input.items.length) throw new AppError(400, 'Add at least one item to the sale.');
+      if (input.items.length > 200) throw new AppError(400, 'That is too many items for one sale.');
 
       const wanted = new Map();
       for (const item of input.items) {
@@ -276,13 +286,16 @@ function openStore(file, { now = () => new Date() } = {}) {
         wanted.set(productId, (wanted.get(productId) ?? 0) + qty);
       }
 
-      return tx(() => {
+      return tx(async (q) => {
         // A repeated click or retry sends the same ref: return the sale already recorded.
-        const existing = ref && get('SELECT id FROM sales WHERE ref = ?', ref);
-        if (existing) return sale(existing.id);
+        const existing = ref && await q.get('SELECT id FROM sales WHERE ref = ?', ref);
+        if (existing) return sale(q, existing.id);
 
+        const ids = [...wanted.keys()];
+        const found = new Map((await q.all(`SELECT * FROM products WHERE id IN (${ids.map(() => '?').join(', ')})`, ...ids)).map((p) => [p.id, p]));
         const lines = [...wanted].map(([id, qty]) => {
-          const p = product(id);
+          const p = found.get(id);
+          if (!p) throw new AppError(404, 'That item no longer exists.');
           if (p.archived || !p.for_sale) throw new AppError(409, `${p.name} is not for sale.`);
           if (p.stock < qty) throw new AppError(409, `Only ${p.stock} ${p.unit} of ${p.name} left in stock.`);
           return { p, qty };
@@ -296,49 +309,47 @@ function openStore(file, { now = () => new Date() } = {}) {
         }
 
         const at = now();
-        const { lastInsertRowid } = run(
+        const { id: saleId } = await q.run(
           `INSERT INTO sales (ref, created_at, day, customer, payment, note, subtotal, discount, total, cost)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ref, at.toISOString(), localDay(at), customer, payment, note, subtotal, discount, total, cost,
         );
-        const saleId = Number(lastInsertRowid);
         for (const { p, qty } of lines) {
-          run('INSERT INTO sale_items (sale_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)',
+          await q.run('INSERT INTO sale_items (sale_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)',
             saleId, p.id, p.name, qty, p.price, p.cost);
-          move(p.id, -qty, 'Sale', { saleId });
+          await move(q, p.id, -qty, 'Sale', { saleId });
         }
-        return sale(saleId);
+        return sale(q, saleId);
       });
     },
 
-    voidSale(id) {
-      return tx(() => {
-        const current = sale(id);
-        if (current.voided_at) throw new AppError(409, 'That sale is already voided.');
-        run('UPDATE sales SET voided_at = ? WHERE id = ?', now().toISOString(), id);
-        for (const item of current.items) move(item.product_id, item.qty, 'Voided sale', { saleId: id });
-        return sale(id);
-      });
-    },
+    voidSale: (id) => tx(async (q) => {
+      const current = await sale(q, id);
+      if (current.voided_at) throw new AppError(409, 'That sale is already voided.');
+      await q.run('UPDATE sales SET voided_at = ? WHERE id = ?', now().toISOString(), id);
+      for (const item of current.items) await move(q, item.product_id, item.qty, 'Voided sale', { saleId: id });
+      return sale(q, id);
+    }),
 
-    sales({ from, to, q } = {}) {
-      const where = [];
+    async sales({ from, to, q: searchText } = {}) {
+      const where = ['1 = 1'];
       const args = [];
       if (day(from, 'From date')) { where.push('s.day >= ?'); args.push(from); }
       if (day(to, 'To date')) { where.push('s.day <= ?'); args.push(to); }
-      const search = text(q, 'Search');
+      const search = text(searchText, 'Search');
       if (search) {
         where.push(`(instr(lower(s.customer), lower(?)) OR s.id = ?
-          OR EXISTS (SELECT 1 FROM sale_items i WHERE i.sale_id = s.id AND instr(lower(i.name), lower(?))))`);
+          OR EXISTS (SELECT 1 FROM sale_items x WHERE x.sale_id = s.id AND instr(lower(x.name), lower(?))))`);
         const number = /^#?\d{1,9}$/.test(search) ? Number(search.replace('#', '')) : -1;
         args.push(search, number, search);
       }
-      const rows = all(
-        `SELECT s.* FROM sales s ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY s.id DESC`, ...args);
-      const itemsFor = db.prepare('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id');
-      return rows.map((r) => ({ ...r, items: itemsFor.all(r.id) }));
+      const filter = where.join(' AND ');
+      const rows = await db.all(`SELECT s.* FROM sales s WHERE ${filter} ORDER BY s.id DESC`, ...args);
+      const items = await db.all(`SELECT i.* FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE ${filter} ORDER BY i.id`, ...args);
+      const bySale = Map.groupBy(items, (i) => i.sale_id);
+      return rows.map((r) => ({ ...r, items: bySale.get(r.id) ?? [] }));
     },
   };
 }
 
-module.exports = { openStore, localDay };
+module.exports = { openStore, localDay, localTime };

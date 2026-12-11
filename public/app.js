@@ -766,13 +766,19 @@ async function settingsView() {
           <p>Signed in as <b>${state.username}</b></p>
           <input type="text" name="username" value="${state.username}" autocomplete="username" hidden>
           ${passwordField('Current password', 'current', 'current-password')}
-          ${passwordField('New password', 'password', 'new-password', 'At least 8 characters. Other devices will be signed out.')}
+          ${passwordField('New password', 'password', 'new-password', `${NEW_PASSWORD_NOTE} Other devices will be signed out.`)}
           ${errorBox}
           <div class="foot"><button type="button" class="left" data-act="sign-out">Sign out</button><button class="primary" type="submit">Change password</button></div>
         </form>
         <section class="card form">
+          <h2 style="margin:0">Two-step sign-in <span class="tag ${state.twoStep ? 'ok' : ''}">${state.twoStep ? 'On' : 'Off'}</span></h2>
+          <p>Signing in also needs a code from your phone, so a stolen password is not enough.</p>
+          <div class="row"><button data-act="two-step">${state.twoStep ? 'Set up a new phone' : 'Turn on'}</button>
+            ${state.twoStep && !state.twoStepRequired && html`<button class="danger" data-act="two-step-off">Turn off</button>`}</div>
+        </section>
+        <section class="card form">
           <h2 style="margin:0">Backup</h2>
-          <p>Your records are saved on this computer only. Download a backup regularly and keep it somewhere else, such as a USB drive or cloud folder.</p>
+          <p>Download a backup regularly and keep it somewhere else, such as a USB drive or cloud folder. It holds your items and sales, but not your login.</p>
           <div><a class="btn" href="/export/backup.db">Download backup</a></div>
         </section>
         </div>
@@ -802,14 +808,18 @@ async function settingsView() {
 
 /* ---------- Sign in ---------- */
 
+const MIN_PASSWORD = 12;
+const NEW_PASSWORD_NOTE = `At least ${MIN_PASSWORD} characters. A few unrelated words work well.`;
+
 function passwordField(label, name, autocomplete, note) {
   return html`<div class="form" style="gap:5px"><label for="pw-${name}">${label}</label>
-    <div class="password"><input id="pw-${name}" name="${name}" type="password" required maxlength="200" autocomplete="${autocomplete}" ${autocomplete === 'new-password' && html`minlength="8"`}>
+    <div class="password"><input id="pw-${name}" name="${name}" type="password" required maxlength="200" autocomplete="${autocomplete}" ${autocomplete === 'new-password' && html`minlength="${MIN_PASSWORD}"`}>
     <button type="button" data-act="show-password" data-for="pw-${name}" aria-pressed="false" aria-label="Show ${label.toLowerCase()}">Show</button></div>
     ${note && html`<span class="muted small">${note}</span>`}</div>`;
 }
 
-function signInPage(message, setup = false) {
+// setup: creating the first login. needSetupCode: the app is online, so a stranger must not be able to do that first.
+function signInPage(message, { setup = false, needSetupCode = false } = {}) {
   renderId += 1; // stop any page that is still loading from replacing this one
   if (dialog.open) dialog.close();
   if ($('#auth')) return;
@@ -818,30 +828,104 @@ function signInPage(message, setup = false) {
     <img src="/logo.png" alt="3DHatch">
     <h1>${setup ? 'Create your login' : 'Sign in'}</h1>
     ${(message || setup) && html`<p class="muted intro">${message || 'You will use this to open 3DHatch from now on.'}</p>`}
-    <label>Username<input name="username" required minlength="${setup ? 3 : 1}" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus></label>
-    ${passwordField('Password', 'password', setup ? 'new-password' : 'current-password', setup && 'At least 8 characters.')}
-    <label class="check"><input type="checkbox" name="remember"><span>Remember me<br><span class="muted">Stay signed in on this device for 30 days. Leave unticked on a shared device.</span></span></label>
+    ${setup && needSetupCode && html`<label>Setup code<input name="setupCode" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      <span class="muted">The SETUP_CODE you chose when you put the app online.</span></label>`}
+    <div class="form" data-step="password">
+      <label>Username<input name="username" required minlength="${setup ? 3 : 1}" maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      ${passwordField('Password', 'password', setup ? 'new-password' : 'current-password', setup && NEW_PASSWORD_NOTE)}
+      <label class="check"><input type="checkbox" name="remember"><span>Remember me<br><span class="muted">Stay signed in on this device for 30 days. Leave unticked on a shared device.</span></span></label>
+    </div>
+    <div class="form" data-step="code" hidden>
+      <label>Code from your authenticator app<input name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="40">
+        <span class="muted">Lost your phone? Enter one of your recovery codes instead.</span></label>
+    </div>
     ${errorBox}
     <button class="primary big" type="submit">${setup ? 'Create login' : 'Sign in'}</button>
-    ${!setup && html`<details><summary>Forgot your password?</summary><p class="small">On the computer that runs 3DHatch, open a terminal in the app's folder and run <b>npm run reset-login</b>. Then reload this page there to create a new login. Your items and sales are kept.</p></details>`}
+    <button type="button" class="link" data-back hidden>Back</button>
+    ${!setup && html`<details><summary>Forgot your password?</summary><p class="small">On your computer, open a terminal in the app's folder and run <b>npm run reset-login</b>, then create a new login. Your items and sales are kept. The steps are in the README, and in DEPLOY.md if the app is online.</p></details>`}
   </form>`);
   const form = $('#auth');
   const f = form.elements;
-  f.username.focus();
+  const showStep = (name) => {
+    for (const el of form.querySelectorAll('[data-step]')) el.hidden = el.dataset.step !== name;
+    $('[data-back]', form).hidden = name !== 'code';
+    f.code.required = name === 'code';
+    f.code.value = '';
+    (name === 'code' ? f.code : f.setupCode ?? f.username).focus();
+  };
+  showStep('password');
+  $('[data-back]', form).addEventListener('click', () => { f.password.value = ''; $('[data-error]', form).hidden = true; showStep('password'); });
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     submit(form, $('[type=submit]', form), async () => {
-      const { username } = await api('POST', setup ? '/api/setup' : '/api/login', {
+      const result = await api('POST', setup ? '/api/setup' : '/api/login', {
         username: f.username.value, password: f.password.value, remember: f.remember.checked,
+        code: setup ? f.setupCode?.value : f.code.value,
       });
-      await signedIn(username);
+      if (result.needCode) return showStep('code');
+      await signedIn(result, f.password.value);
     });
   });
 }
 
-async function signedIn(username) {
-  state.username = username;
-  $('#who').textContent = username;
+// Walks through turning on two-step sign-in inside root: password, QR code, then recovery codes.
+function twoStepSetup(root, { password = '', intro, onCancel, onDone }) {
+  const buttons = (label) => html`<div class="foot">${onCancel && html`<button type="button" data-cancel>Cancel</button>`}<button class="primary" type="submit">${label}</button></div>`;
+  const step = (content, action) => {
+    put(root, html`<form class="form">${content}</form>`);
+    const form = $('form', root);
+    $('[data-cancel]', form)?.addEventListener('click', onCancel);
+    $('input:not([type=checkbox])', form)?.focus();
+    form.addEventListener('submit', (e) => { e.preventDefault(); submit(form, $('[type=submit]', form), () => action(form.elements)); });
+  };
+
+  const askPassword = () => step(html`<h2 style="margin:0">Two-step sign-in</h2>${intro && html`<p>${intro}</p>`}
+    ${passwordField('Your password', 'confirm', 'current-password')}${errorBox}${buttons('Continue')}`,
+  async (f) => { password = f.confirm.value; await showQr(); });
+
+  async function showQr() {
+    const { secret, uri, qr } = await api('POST', '/api/two-step/start', { password });
+    step(html`<h2 style="margin:0">Set up two-step sign-in</h2>${intro && html`<p>${intro}</p>`}
+      <ol class="steps"><li>Install an authenticator app on your phone, such as Google Authenticator, Microsoft Authenticator or 2FAS.</li>
+        <li>In that app, add an account and scan this code.</li></ol>
+      <svg class="qr" viewBox="-4 -4 ${qr.size + 8} ${qr.size + 8}" role="img" aria-label="QR code for your authenticator app"><rect x="-4" y="-4" width="100%" height="100%" fill="#fff"/><path d="${qr.path}" fill="#000"/></svg>
+      <details style="margin:0"><summary>Can't scan it?</summary><p class="small">On this phone, <a href="${uri}">open your authenticator app</a>. Or type this key into it:<br><b class="key">${secret.match(/.{4}/g).join(' ')}</b></p></details>
+      <label>Enter the 6-digit code it shows<input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="10"></label>
+      ${errorBox}${buttons('Turn on')}`,
+    async (f) => showRecovery((await api('POST', '/api/two-step/confirm', { code: f.code.value })).recoveryCodes));
+  }
+
+  function showRecovery(codes) {
+    step(html`<h2 style="margin:0">Save your recovery codes</h2>
+      <p>If you lose your phone, each of these lets you sign in once. <b>They are only shown now.</b> Print them or write them down, and keep them somewhere safe away from your phone.</p>
+      <ul class="codes">${codes.map((c) => html`<li>${c}</li>`)}</ul>
+      <div><button type="button" data-copy>Copy codes</button></div>
+      <label class="check"><input type="checkbox" required><span>I have saved these codes</span></label>
+      ${errorBox}<div class="foot"><button class="primary" type="submit">Done</button></div>`, onDone);
+    $('[data-copy]', root).addEventListener('click', async (e) => {
+      try { await navigator.clipboard.writeText(codes.join('\n')); e.target.textContent = 'Copied'; } catch { e.target.textContent = 'Select and copy them instead'; }
+    });
+  }
+
+  if (password) {
+    showQr().catch((err) => { password = ''; askPassword(); const box = $('[data-error]', root); box.textContent = err.message; box.hidden = false; });
+  } else askPassword();
+}
+
+async function signedIn(account, password) {
+  Object.assign(state, { username: account.username, twoStep: account.twoStep, twoStepRequired: account.twoStepRequired });
+  $('#who').textContent = account.username;
+  if (account.twoStepRequired && !account.twoStep) {
+    renderId += 1;
+    document.body.classList.add('signed-out');
+    put(main, html`<div class="card form auth"><img src="/logo.png" alt="3DHatch"><div data-two-step></div><button type="button" class="link" data-act="sign-out">Sign out</button></div>`);
+    twoStepSetup($('[data-two-step]', main), {
+      password,
+      intro: 'The app is on the internet, so signing in also needs a code from your phone. This keeps your records safe even if someone learns your password.',
+      onDone: () => signedIn({ ...account, twoStep: true }),
+    });
+    return;
+  }
   put(main, '');
   document.body.classList.remove('signed-out');
   await render();
@@ -849,8 +933,9 @@ async function signedIn(username) {
 
 async function start() {
   try {
-    const { username, setupNeeded } = await api('GET', '/api/session');
-    if (username) await signedIn(username); else signInPage('', setupNeeded);
+    const account = await api('GET', '/api/session');
+    if (account.username) await signedIn(account);
+    else signInPage('', { setup: account.setupNeeded, needSetupCode: account.setupCode });
   } catch (err) {
     put(main, html`<div class="card empty"><h2>3DHatch could not open</h2><p>${err.message}</p>
       <p>If the app was just updated, stop it and start it again.</p><button data-act="restart">Try again</button></div>`);
@@ -871,6 +956,31 @@ const actions = {
   stock: (id) => stockDialog(findProduct(id)),
   print: () => window.print(),
   restart: () => start(),
+  'two-step': () => {
+    openDialog(html`<div data-two-step></div>`);
+    twoStepSetup($('[data-two-step]', dialog), {
+      intro: state.twoStep ? 'This replaces your current phone and recovery codes.' : '',
+      onCancel: () => dialog.close(),
+      onDone: async () => { state.twoStep = true; dialog.close(); await render(); toast('Two-step sign-in is on'); },
+    });
+  },
+  'two-step-off': () => {
+    openDialog(html`<form class="form" id="two-step-off"><h2 style="margin:0">Turn off two-step sign-in?</h2>
+      <p>Anyone who knows your password could then sign in without your phone.</p>
+      ${passwordField('Your password', 'confirm', 'current-password')}${errorBox}
+      <div class="foot"><button type="button" data-close>Cancel</button><button class="danger" type="submit">Turn off</button></div></form>`);
+    const form = $('#two-step-off');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submit(form, $('[type=submit]', form), async () => {
+        await api('POST', '/api/two-step/stop', { password: form.elements.confirm.value });
+        state.twoStep = false;
+        dialog.close();
+        await render();
+        toast('Two-step sign-in is off');
+      });
+    });
+  },
   'sign-out': async () => { await api('POST', '/api/logout', {}); location.reload(); },
   'show-password': (_, button) => {
     const input = document.getElementById(button.dataset.for);

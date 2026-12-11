@@ -9,5 +9,10 @@
     "reset-login": "node --disable-warning=ExperimentalWarning reset-login.js",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
   },
-  "engines": { "node": ">=22.13" }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@libsql/client": "0.18.0"
+  }
 }

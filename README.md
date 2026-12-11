@@ -10,7 +10,7 @@ Or, from a terminal: `npm start`
 
 The first time, you create a username and password. After that the app asks you to sign in. Tick **Remember me** to stay signed in on that device for 30 days. Without it, you are signed out when the browser closes, or after 12 hours without use.
 
-It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to install.
+It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to install to use it on your own computer.
 
 ## What each page does
 
@@ -27,13 +27,21 @@ Profit is the sale total minus the "Cost to make" saved on each item at the time
 
 ## Your data
 
-Everything is in the `data` folder. Use **Settings > Download backup** regularly. To restore a backup, stop the app, delete everything in `data`, put the backup file there and rename it `3dhatch.db`.
+Everything is in the `data` folder. The app also keeps a daily copy for the last 14 days in `data/backups`, but those are lost if the computer is. Use **Settings > Download backup** regularly. Backups do not include your login, so after restoring one you create a new login. To restore a backup, stop the app, delete everything in `data`, put the backup file there and rename it `3dhatch.db`.
 
 ## Forgot your password
 
 In a terminal in this folder, run `npm run reset-login`, then open the app on this computer to create a new login. Your items and sales are kept.
 
 You can change your password in **Settings**. That signs out every other device.
+
+## Two-step sign-in
+
+In **Settings**, you can make signing in also need a code from your phone. Save the recovery codes it gives you, because they let you in if you lose the phone.
+
+## Put it on a website
+
+See [DEPLOY.md](DEPLOY.md) for Vercel. Do not put the app online any other way without reading it first.
 
 ## Use it from a phone on the same Wi-Fi
 
@@ -42,7 +50,9 @@ Run `HOST=0.0.0.0 npm start`, then open `http://<this computer's IP address>:333
 ## For developers
 
 - `server.js`: web server and CSV/backup downloads
-- `auth.js`: passwords, sessions and "Remember me"
+- `auth.js`: passwords, two-step codes, sessions and limits on wrong tries
+- `db.js`: the database, either a file or Turso
+- `api/index.js` and `vercel.json`: the app on Vercel
 - `store.js`: database and all sales and stock rules
 - `public/`: the interface
 - `npm test`: runs the tests
