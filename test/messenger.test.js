@@ -269,6 +269,15 @@ test('the keyword alone, without Claude, shows how to type an order', async (t) 
   assert.equal((await store.orders({ view: 'open' })).length, 0);
 });
 
+test('Facebook\'s long message ids work as order references', async (t) => {
+  const { store, deliver, shopSays, sent } = await shop(t);
+  const message = shopSays('#order Ana; 1 dragon blue');
+  message.message.mid = `m_${'AbCd1234'.repeat(20)}`; // 162 characters, like a real one
+  await deliver([message]);
+  assert.equal((await store.orders({ view: 'open' })).length, 1);
+  assert.match(sent[0].text, /^Order #0001 for Ana/);
+});
+
 test('a typed order Facebook sends twice is added once', async (t) => {
   const { store, deliver, shopSays, sent } = await shop(t);
   const message = shopSays('#order Ana; 1 dragon red');

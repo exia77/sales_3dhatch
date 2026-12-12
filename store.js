@@ -555,7 +555,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
 
     // psid: the order was made from the shop's Messenger chat with this customer.
     async createOrder(input, { psid = '' } = {}) {
-      const ref = text(input.ref, 'Reference', { max: 80 }) || null;
+      const ref = text(input.ref, 'Reference', { max: 500 }) || null; // Messenger's message ids are long
       const { items, fields } = orderFields(input);
       return tx(async (q) => {
         const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
