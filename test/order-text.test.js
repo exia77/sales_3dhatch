@@ -1,0 +1,78 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readOrder, readDay, readItem } = require('../order-text');
+
+const products = [
+  { id: 1, name: 'Articulated Dragon', color: 'Blue', price: 25000, stock: 3 },
+  { id: 2, name: 'Articulated Dragon', color: 'Red', price: 25000, stock: 0 },
+  { id: 3, name: 'Articulated Dragon', color: 'Light blue', price: 26000, stock: 1 },
+  { id: 4, name: 'Egg Planter', color: '', price: 18000, stock: 5 },
+  { id: 5, name: 'Phone Stand', color: 'Black', price: 15000, stock: 2 },
+];
+const item = (line) => {
+  const r = readItem(line, products);
+  return r.problem ?? [r.product?.id ?? r.name, r.qty, r.price];
+};
+
+test('items are matched to the inventory by name and colour, in any order and case', () => {
+  assert.deepEqual(item('2 Articulated Dragon Blue'), [1, 2, 25000]);
+  assert.deepEqual(item('2x articulated dragons blue'), [1, 2, 25000]);
+  assert.deepEqual(item('blue articulated dragon x3'), [1, 3, 25000]);
+  assert.deepEqual(item('- 1 Articulated Dragon light blue'), [3, 1, 26000]);
+  assert.deepEqual(item('egg planter'), [4, 1, 18000]);
+  assert.deepEqual(item('3 pcs Phone stand'), [5, 3, 15000]); // the only colour it comes in
+  assert.deepEqual(item('2 Articulated Dragon Blue ₱200'), [1, 2, 20000]); // an agreed price
+});
+
+test('unclear items are refused with a reason', () => {
+  assert.match(item('2 Articulated Dragon'), /which one\? Blue, Red or Light blue/);
+  assert.match(item('Articulated Dragon Blue 2'), /put the quantity first/);
+  assert.match(item('1 vase'), /not in the inventory/);
+  assert.match(item('0 egg planter'), /at least 1/);
+});
+
+test('anything else with a price becomes a custom item', () => {
+  assert.deepEqual(item('1 Name keychain ANA 80'), ['Name keychain ANA', 1, 8000]);
+  assert.deepEqual(item('2 Lithophane 12x12 cm P1,250.50'), ['Lithophane 12x12 cm', 2, 125050]);
+});
+
+test('dates are read in the usual ways, and always land on or after today', () => {
+  const today = '2026-12-12'; // a Saturday
+  assert.equal(readDay('Dec 20', today), '2026-12-20');
+  assert.equal(readDay('20 December', today), '2026-12-20');
+  assert.equal(readDay('12/20', today), '2026-12-20');
+  assert.equal(readDay('1/5', today), '2027-01-05');
+  assert.equal(readDay('2027-02-01', today), '2027-02-01');
+  assert.equal(readDay('tomorrow', today), '2026-12-13');
+  assert.equal(readDay('bukas', today), '2026-12-13');
+  assert.equal(readDay('friday', today), '2026-12-18');
+  assert.equal(readDay('sat', today), '2026-12-19');
+  assert.equal(readDay('Feb 30', today), null);
+  assert.equal(readDay('soon', today), null);
+});
+
+test('a whole order: details on the first line, then the items', () => {
+  const { order } = readOrder('Ana Reyes, 0917-123-4567, Lalamove to 12 Rizal St, due Dec 20, paid 300, gift wrap\n1 Egg Planter; 2 articulated dragon red', products, { today: '2026-12-12' });
+  assert.deepEqual(order, {
+    customer: 'Ana Reyes', contact: '0917-123-4567', delivery: 'Lalamove to 12 Rizal St', due: '2026-12-20', paid: 30000, note: 'gift wrap',
+    items: [
+      { product_id: 4, qty: 1, price: 18000, from_stock: true },
+      { product_id: 2, qty: 2, price: 25000, from_stock: false },
+    ],
+  });
+  assert.equal(readOrder('\n1 Egg Planter', products, { today: '2026-12-12' }).order.customer, 'Messenger customer');
+});
+
+test('an order with no items, or with problems, is not made', () => {
+  assert.deepEqual(readOrder('Ana, pickup', products, { today: '2026-12-12' }), { empty: true, details: 'Ana, pickup' });
+  assert.deepEqual(readOrder('Ana, due someday\n1 Egg Planter', products, { today: '2026-12-12' }).problems,
+    ['"due someday": write the date like Dec 20 or 12/20.']);
+  assert.deepEqual(readOrder('Ana, dp 500\n1 Egg Planter', products, { today: '2026-12-12' }).problems,
+    ['The amount paid is more than the order total.']);
+});
+
+test('a number at the end is a price only when the quantity comes first', () => {
+  assert.match(item('Name keychain 3'), /put the quantity first/);
+  assert.deepEqual(item('Name keychain ₱80'), ['Name keychain', 1, 8000]);
+});

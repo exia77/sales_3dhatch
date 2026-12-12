@@ -3,6 +3,8 @@
 const { openTurso } = require('../db');
 const { createHandler, readPublicUrl } = require('../server');
 const { openStore } = require('../store');
+const { messengerFromEnv } = require('../messenger');
+const { waitUntil } = require('@vercel/functions');
 
 // Vercel's clock is always UTC. Sales must be counted by the shop's own day.
 process.env.SHOP_TIMEZONE ||= 'Asia/Manila';
@@ -17,7 +19,13 @@ async function start() {
   const address = env.PUBLIC_URL || (env.VERCEL_PROJECT_PRODUCTION_URL && `https://${env.VERCEL_PROJECT_PRODUCTION_URL}`);
   if (!address) throw new Error('Add PUBLIC_URL in the Vercel project settings, then redeploy. See DEPLOY.md.');
   const store = await openStore(openTurso(env.TURSO_DATABASE_URL, env.TURSO_AUTH_TOKEN));
-  return createHandler(store, { publicUrl: readPublicUrl(address), setupCode: env.SETUP_CODE, log: (message) => console.log(message) });
+  const log = (message) => console.log(message);
+  return createHandler(store, {
+    publicUrl: readPublicUrl(address), setupCode: env.SETUP_CODE, log,
+    messenger: messengerFromEnv(store, env, log),
+    // Vercel stops a function once it has answered, unless told to wait for the remaining work.
+    background: (work) => waitUntil(work.catch((err) => console.error(err))),
+  });
 }
 
 module.exports = async (req, res) => {

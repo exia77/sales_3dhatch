@@ -137,17 +137,39 @@ const SCHEMA = `
     );
     CREATE INDEX IF NOT EXISTS order_events_order ON order_events (order_id);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    -- Facebook Messenger: what each customer and the shop said, newest last. mid is Messenger's message id.
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id INTEGER PRIMARY KEY,
+      psid TEXT NOT NULL,
+      mid TEXT UNIQUE,
+      role TEXT NOT NULL CHECK (role IN ('customer', 'shop')),
+      text TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chat_messages_psid ON chat_messages (psid, id);
+    CREATE TABLE IF NOT EXISTS chat_limits (key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL);
 `;
 // In an order that keeps every reference valid while copying.
 const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'orders', 'order_items', 'order_events', 'movements'];
 
 const OPEN = ['new', 'printing', 'ready'];
 const EVENTS = { new: 'Moved to New', printing: 'Printing started', ready: 'Ready', cancelled: 'Cancelled' };
+const CHAT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+
+// The name copied into orders and sales, so items that differ only in colour can be told apart later.
+const itemName = (p) => (p.color ? `${p.name} (${p.color})` : p.name);
 
 async function prepare(db) {
   await db.script(SCHEMA);
   // Marks the one hidden product that one-off order items are sold under.
-  await addColumns(db, 'products', { custom: 'INTEGER NOT NULL DEFAULT 0' });
+  await addColumns(db, 'products', {
+    custom: 'INTEGER NOT NULL DEFAULT 0',
+    // A colour name such as "Red", and the shade shown beside it ('' when none).
+    color: "TEXT NOT NULL DEFAULT ''",
+    color_hex: "TEXT NOT NULL DEFAULT ''",
+  });
+  // The Messenger customer an order was made for.
+  await addColumns(db, 'orders', { psid: "TEXT NOT NULL DEFAULT ''" });
 }
 
 async function openStore(db, { now = () => new Date() } = {}) {
@@ -191,7 +213,15 @@ async function openStore(db, { now = () => new Date() } = {}) {
       money(input.cost, 'Cost'),
       forSale ? money(input.price, 'Price') : 0,
       int(input.low_stock, 'Low-stock level'),
+      ...colorFields(input),
     ];
+  }
+
+  function colorFields(input) {
+    const color = text(input.color, 'Color', { max: 40 });
+    const hex = text(input.color_hex, 'Color shade', { max: 7 }).toLowerCase();
+    if (hex && !/^#[0-9a-f]{6}$/.test(hex)) throw new AppError(400, 'Choose the color shade again.');
+    return [color, color ? hex : ''];
   }
 
   async function settings() {
@@ -289,7 +319,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
         throw new AppError(409, p && !p.custom ? `${p.name} is not for sale.` : 'That item no longer exists.');
       }
       await q.run('INSERT INTO order_items (order_id, product_id, name, qty, price, cost, from_stock) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        orderId, i.product_id, p ? p.name : i.name, i.qty, i.price, i.cost, i.from_stock);
+        orderId, i.product_id, p ? itemName(p) : i.name, i.qty, i.price, i.cost, i.from_stock);
     }
   }
 
@@ -297,8 +327,43 @@ async function openStore(db, { now = () => new Date() } = {}) {
     if (!OPEN.includes(current.status)) throw new AppError(409, `This order is already ${current.status === 'done' ? 'completed' : 'cancelled'}.`);
   };
 
+  const time = () => now().getTime();
+
+  // Messenger conversations. Kept apart from the shop records, and left out of backups.
+  const chat = {
+    // Returns false if this message was already saved, because Messenger sends some events more than once.
+    async save(psid, { mid = null, role, text: body, at = time() }) {
+      const { changes } = await db.run('INSERT INTO chat_messages (psid, mid, role, text, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (mid) DO NOTHING',
+        psid, mid, role, body, at);
+      return changes > 0;
+    },
+    // The latest messages, oldest first.
+    async history(psid, limit = 60) {
+      const rows = await db.all('SELECT id, role, text, created_at FROM chat_messages WHERE psid = ? ORDER BY id DESC LIMIT ?', psid, limit);
+      return rows.reverse();
+    },
+    // Counts one use of an allowance, and says whether it is still within max.
+    async allow(key, max, ms) {
+      const t = time();
+      const { count } = await db.get(
+        `INSERT INTO chat_limits (key, count, expires) VALUES (?, 1, ?)
+         ON CONFLICT (key) DO UPDATE SET
+           count = CASE WHEN expires <= ? THEN 1 ELSE count + 1 END,
+           expires = CASE WHEN expires <= ? THEN excluded.expires ELSE expires END
+         RETURNING count`, key, t + ms, t, t);
+      return count <= max;
+    },
+    ordersOf: async (psid) => (await db.all('SELECT id FROM orders WHERE psid = ? ORDER BY id DESC LIMIT 5', psid))
+      .map((r) => r.id),
+    async tidy() {
+      await db.run('DELETE FROM chat_messages WHERE created_at < ?', time() - CHAT_KEEP_MS);
+      await db.run('DELETE FROM chat_limits WHERE expires <= ?', time());
+    },
+  };
+
   return {
     auth,
+    chat,
     settings,
     sale: (id) => sale(db, id),
     close: () => db.close(),
@@ -352,8 +417,8 @@ async function openStore(db, { now = () => new Date() } = {}) {
       const opening = int(input.stock ?? 0, 'Opening stock');
       return tx(async (q) => {
         const { id } = await q.run(
-          `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, color, color_hex, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ...fields, now().toISOString(),
         );
         if (opening) await move(q, id, opening, 'Opening stock');
@@ -366,7 +431,8 @@ async function openStore(db, { now = () => new Date() } = {}) {
       return tx(async (q) => {
         await product(q, id);
         await q.run(
-          `UPDATE products SET name = ?, sku = ?, category = ?, unit = ?, for_sale = ?, cost = ?, price = ?, low_stock = ?
+          `UPDATE products SET name = ?, sku = ?, category = ?, unit = ?, for_sale = ?, cost = ?, price = ?, low_stock = ?,
+             color = ?, color_hex = ?
            WHERE id = ?`,
           ...fields, id,
         );
@@ -442,7 +508,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
         }
         const saleId = await recordSale(q, {
           ref, customer, payment, note, discount,
-          lines: lines.map(({ p, qty }) => ({ product_id: p.id, name: p.name, qty, price: p.price, cost: p.cost })),
+          lines: lines.map(({ p, qty }) => ({ product_id: p.id, name: itemName(p), qty, price: p.price, cost: p.cost })),
         });
         return sale(q, saleId);
       });
@@ -487,17 +553,18 @@ async function openStore(db, { now = () => new Date() } = {}) {
 
     order: (id) => order(db, id),
 
-    async createOrder(input) {
+    // psid: the order was made from the shop's Messenger chat with this customer.
+    async createOrder(input, { psid = '' } = {}) {
       const ref = text(input.ref, 'Reference', { max: 80 }) || null;
       const { items, fields } = orderFields(input);
       return tx(async (q) => {
         const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
         if (existing) return order(q, existing.id);
-        const columns = ['ref', 'created_at', ...Object.keys(fields)];
+        const columns = ['ref', 'created_at', 'status', 'psid', ...Object.keys(fields)];
         const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
-          ref, now().toISOString(), ...Object.values(fields));
+          ref, now().toISOString(), 'new', psid, ...Object.values(fields));
         await saveOrderItems(q, id, items);
-        await logEvent(q, id, 'Order created');
+        await logEvent(q, id, psid ? 'Made from the Messenger chat' : 'Order created');
         return order(q, id);
       });
     },

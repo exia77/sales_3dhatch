@@ -19,14 +19,15 @@ It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to 
   - **Sales**: which items earn the most, plus sales by category, weekday, payment method and customer.
   - **Inventory**: how long each product will last at its current rate of sale, what is not selling, and where your stock value sits.
 - **Orders**: jobs customers have asked for. Follow each one through New, Printing and Ready, with its due date, deposit and delivery details. **Complete** records the sale and updates stock.
+  - **#order on Facebook Messenger**: type the order in a customer's chat on your Page, starting with #order, and it is added here. Free. See [MESSENGER.md](MESSENGER.md).
   - **From stock** takes the item out of stock when the order is completed. **Print to order** is for pieces you make for that order, so it needs no stock.
   - **Add custom item** is for one-off jobs that are not in your inventory.
   - A deposit counts in your sales only when the order is completed. To undo a completed order, void its sale.
   - **New sale** (a button here and on the Dashboard) is for walk-in customers who buy on the spot. Choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed.
   - **Closed orders** lists completed and cancelled orders.
   - **Sales history** lists every sale, from New sale and from completed orders. Search it, reprint receipts, void a sale (this returns its stock) and export to CSV.
-- **Inventory**: add and edit items. Use **Stock** to add new stock, record used or damaged items, or correct a count. Every change is kept in the stock history. Untick "I sell this item" for supplies such as filament.
-- **Settings**: shop name, currency, payment methods, receipt message and backup.
+- **Inventory**: add and edit items. Use **Stock** to add new stock, record used or damaged items, or correct a count. Every change is kept in the stock history. Untick "I sell this item" for supplies such as filament. Give an item a **Color** (pick a common one or type your own, then fine-tune the shade) and it shows beside the item here, on New sale and when adding to an order. Sell the same print in several colors by adding each color as its own item, so each has its own stock.
+- **Settings**: shop name, currency, payment methods, receipt message, Facebook Messenger, and backup.
 
 Profit is the sale total minus the "Cost to make" saved on each item at the time of the sale. It does not include rent, electricity or other expenses, or supplies marked as used.
 
@@ -48,6 +49,8 @@ In **Settings**, you can make signing in also need a code from your phone. Save 
 
 See [DEPLOY.md](DEPLOY.md) for Vercel. Do not put the app online any other way without reading it first.
 
+Once it is online, typing an order after #order in a chat on your Facebook Page adds it to the app. See [MESSENGER.md](MESSENGER.md).
+
 ## Use it from a phone on the same Wi-Fi
 
 Run `HOST=0.0.0.0 npm start`, then open `http://<this computer's IP address>:3333` on the phone and sign in. Create your login on this computer first. The connection is not encrypted, so only do this on a network you trust, and never open the app to the internet this way.
@@ -57,6 +60,8 @@ Run `HOST=0.0.0.0 npm start`, then open `http://<this computer's IP address>:333
 - `server.js`: web server and CSV/backup downloads
 - `auth.js`: passwords, two-step codes, sessions and limits on wrong tries
 - `db.js`: the database, either a file or Turso
+- `messenger.js`: Facebook Messenger webhook for #order (and, with an API key, Claude reading the chat)
+- `order-text.js`: reads an order typed after #order
 - `api/index.js` and `vercel.json`: the app on Vercel
 - `store.js`: database and all sales and stock rules
 - `public/`: the interface

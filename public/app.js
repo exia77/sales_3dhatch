@@ -385,7 +385,7 @@ async function sellView() {
       <div class="head"><h1>New sale</h1><a class="btn" href="#orders">Back to orders</a></div>
       <div class="sell">
         <section aria-label="Items">
-          <div class="filters"><label class="grow">Find an item<input type="search" id="find" placeholder="Name, SKU or category" autocomplete="off"></label></div>
+          <div class="filters"><label class="grow">Find an item<input type="search" id="find" placeholder="Name, color, SKU or category" autocomplete="off"></label></div>
           <div class="products" id="products"></div>
         </section>
         <form class="card cart" id="cart">
@@ -409,11 +409,11 @@ async function sellView() {
 
       function drawProducts() {
         const q = $('#find').value.trim().toLowerCase();
-        const shown = sellable.filter((p) => `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q));
+        const shown = sellable.filter((p) => `${p.name} ${p.color} ${p.sku} ${p.category}`.toLowerCase().includes(q));
         put($('#products'), shown.length ? shown.map((p) => {
           const left = p.stock - (state.cart.get(p.id) ?? 0);
           return html`<button type="button" class="product" data-add="${p.id}" ${left <= 0 && html`disabled`}>
-            <b>${p.name}</b><span class="small muted">${p.stock ? `${left} ${p.unit} left` : 'Out of stock'}</span>
+            <b>${p.name}</b>${colorLabel(p)}<span class="small muted">${p.stock ? `${left} ${p.unit} left` : 'Out of stock'}</span>
             <span class="price">${cash(p.price)}</span></button>`;
         }) : html`<p class="muted">No items match your search.</p>`);
       }
@@ -529,6 +529,7 @@ function showReceipt(sale, title) {
 
 /* ---------- Orders ---------- */
 
+const OPEN = ['new', 'printing', 'ready'];
 const STATUS = { new: 'New', printing: 'Printing', ready: 'Ready', done: 'Completed', cancelled: 'Cancelled' };
 const NEXT = { new: ['printing', 'Start printing'], printing: ['ready', 'Mark ready'] };
 const openFilter = { view: 'open', q: '' };
@@ -540,7 +541,7 @@ function dueTag(order) {
   if (!order.due) return html`<span class="muted small">No due date</span>`;
   const days = Math.round((dayDate(order.due) - dayDate(dayKey(new Date()))) / 864e5);
   const label = dayLabel(order.due);
-  if (!['new', 'printing', 'ready'].includes(order.status)) return html`<span class="muted small">Due ${label}</span>`;
+  if (!OPEN.includes(order.status)) return html`<span class="muted small">Due ${label}</span>`;
   if (days < 0) return html`<span class="tag low">Overdue, ${label}</span>`;
   if (days <= 2) return html`<span class="tag">${['Due today', 'Due tomorrow', `Due ${label}`][days]}</span>`;
   return html`<span class="muted small">Due ${label}</span>`;
@@ -604,17 +605,23 @@ function board(rows) {
   return html`<div class="board">${['new', 'printing', 'ready'].map((status) => {
     const list = rows.filter((o) => o.status === status);
     return html`<section class="lane"><h2>${STATUS[status]} <span class="muted">${list.length}</span></h2>
-      ${list.length ? list.map((o) => html`<article class="card order">
-        <div class="order-top"><b>${o.customer}</b><span class="muted small">${saleNo(o.id)}</span></div>
-        <p>${itemList(o.items)}</p>
-        <div>${dueTag(o)}</div>
-        <div class="order-top"><b class="num">${cash(o.total)}</b><span class="muted small">${balanceText(o)}</span></div>
-        <div class="row"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button>
-          ${NEXT[status]
-            ? html`<button class="primary" data-act="order-status" data-id="${o.id}" data-status="${NEXT[status][0]}" aria-label="${NEXT[status][1]}, order ${saleNo(o.id)}">${NEXT[status][1]}</button>`
-            : html`<button class="primary" data-act="complete-order" data-id="${o.id}" aria-label="Complete order ${saleNo(o.id)}">Complete</button>`}</div>
-      </article>`) : html`<p class="muted small lane-empty">Nothing here.</p>`}</section>`;
+      ${list.length ? list.map((o) => orderCard(o, NEXT[status]
+        ? html`<button class="primary" data-act="order-status" data-id="${o.id}" data-status="${NEXT[status][0]}" aria-label="${NEXT[status][1]}, order ${saleNo(o.id)}">${NEXT[status][1]}</button>`
+        : html`<button class="primary" data-act="complete-order" data-id="${o.id}" aria-label="Complete order ${saleNo(o.id)}">Complete</button>`))
+        : html`<p class="muted small lane-empty">Nothing here.</p>`}</section>`;
   })}</div>`;
+}
+
+const fromMessenger = (o) => o.psid && html`<span class="tag">Messenger</span>`;
+
+function orderCard(o, buttons) {
+  return html`<article class="card order">
+    <div class="order-top"><b>${o.customer}</b><span class="muted small">${saleNo(o.id)}</span></div>
+    <p>${itemList(o.items)}</p>
+    <div>${dueTag(o)} ${fromMessenger(o)}</div>
+    <div class="order-top"><b class="num">${cash(o.total)}</b><span class="muted small">${balanceText(o)}</span></div>
+    <div class="row"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button>${buttons}</div>
+  </article>`;
 }
 
 function closedOrders(rows) {
@@ -628,7 +635,7 @@ function closedOrders(rows) {
 
 async function orderDetails(id) {
   const o = await api('GET', `/api/orders/${id}`);
-  const open = ['new', 'printing', 'ready'].includes(o.status);
+  const open = OPEN.includes(o.status);
   const row = (label, value) => value && html`<div><span class="muted">${label}</span><span>${value}</span></div>`;
   openDialog(html`<div class="form">
     <div><h2 style="margin:0">Order ${saleNo(o.id)}</h2><p class="muted small">Added ${when(o.created_at)}</p></div>
@@ -679,7 +686,7 @@ async function orderDialog(id) {
     </div>
     <div id="order-lines" class="order-lines"></div>
     <div class="row">
-      <select id="add-item" class="auto" aria-label="Add a product"><option value="">Add a product…</option>${sellable.map((p) => html`<option value="${p.id}">${p.name} (${cash(p.price)}, ${p.stock} in stock)</option>`)}</select>
+      <select id="add-item" class="auto" aria-label="Add a product"><option value="">Add a product…</option>${sellable.map((p) => html`<option value="${p.id}">${p.name}${p.color && `, ${p.color}`} (${cash(p.price)}, ${p.stock} in stock)</option>`)}</select>
       <button type="button" id="add-custom">Add custom item</button>
     </div>
     <div class="two">
@@ -788,6 +795,22 @@ async function completeOrderDialog(id) {
 
 /* ---------- Inventory ---------- */
 
+// Common filament colours. Picking one fills in its shade; any other name works too.
+const COLORS = {
+  White: '#f7f6f2', Black: '#1f1f1f', Gray: '#8c8f93', Silver: '#c3c6ca', Red: '#d22f2f', Orange: '#f27a0c',
+  Yellow: '#f9c623', Green: '#2f8f3e', 'Light green': '#8bc34a', Blue: '#1f5fc4', 'Light blue': '#62b3f2',
+  Navy: '#1d2f5e', Purple: '#7b3fa0', Pink: '#ec6fa5', Brown: '#7a5140', Beige: '#e6d3ae', Wood: '#b08a5a',
+  Gold: '#c9a227', Copper: '#b8703f', Clear: '', 'Glow in the dark': '#d4f5a0', Multicolor: '',
+};
+const knownColor = (name) => Object.keys(COLORS).find((c) => c.toLowerCase() === name.trim().toLowerCase());
+function colorDot(p) {
+  if (!p.color) return '';
+  const kind = /multi|rainbow/i.test(p.color) ? 'multi' : /clear|transparent/i.test(p.color) ? 'clear' : '';
+  if (!kind && !p.color_hex) return '';
+  return html`<span class="dot ${kind}" style="${kind ? '' : `background:${p.color_hex}`}" aria-hidden="true"></span>`;
+}
+const colorLabel = (p) => p.color && html`<span class="color">${colorDot(p)}${p.color}</span>`;
+
 const inventoryFilter = { q: '', show: 'all' };
 
 async function inventoryView() {
@@ -802,7 +825,7 @@ async function inventoryView() {
   return {
     content: html`${head}
       <div class="filters">
-        <label class="grow">Search<input type="search" id="q" value="${inventoryFilter.q}" placeholder="Name, SKU or category" autocomplete="off"></label>
+        <label class="grow">Search<input type="search" id="q" value="${inventoryFilter.q}" placeholder="Name, color, SKU or category" autocomplete="off"></label>
         <label>Show<select id="show">${[['all', 'All items'], ['low', 'Low stock'], ['sale', 'Products for sale'], ['supply', 'Supplies'], ['archived', 'Removed items']]
           .map(([v, l]) => html`<option value="${v}" ${inventoryFilter.show === v && html`selected`}>${l}</option>`)}</select></label>
       </div>
@@ -813,11 +836,11 @@ async function inventoryView() {
         const q = inventoryFilter.q.trim().toLowerCase();
         const rows = state.products.filter((p) => !p.custom && (show === 'archived' ? p.archived : !p.archived)
           && (show !== 'low' || isLow(p)) && (show !== 'sale' || p.for_sale) && (show !== 'supply' || !p.for_sale)
-          && `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q));
+          && `${p.name} ${p.color} ${p.sku} ${p.category}`.toLowerCase().includes(q));
         put($('#items'), rows.length ? html`<table class="stack">
           <thead><tr><th>Item</th><th>Category</th><th class="num">Stock</th><th class="num">Cost</th><th class="num">Price</th><th><span hidden>Actions</span></th></tr></thead>
           <tbody>${rows.map((p) => html`<tr>
-            <td class="name"><b>${p.name}</b>${p.sku && html`<br><span class="muted small">${p.sku}</span>`}</td>
+            <td class="name"><b>${p.name}</b>${(p.color || p.sku) && html`<span class="item-meta">${colorLabel(p)}${p.sku && html`<span class="muted">${p.sku}</span>`}</span>`}</td>
             <td class="wide-only">${p.category || html`<span class="muted">None</span>`}</td>
             <td class="num stock">${!p.archived && isLow(p) && html`<span class="tag low">${p.stock ? 'Low' : 'Out'}</span> `}${p.stock.toLocaleString('en-PH')} ${p.unit}</td>
             <td class="num wide-only">${cash(p.cost)}</td>
@@ -837,7 +860,8 @@ async function inventoryView() {
 
 function productDialog(p) {
   const categories = [...new Set(state.products.map((x) => x.category).filter(Boolean))].sort();
-  const v = p ?? { name: '', sku: '', category: '', unit: 'pcs', for_sale: 1, cost: 0, price: 0, low_stock: 3 };
+  const v = p ?? { name: '', sku: '', category: '', unit: 'pcs', for_sale: 1, cost: 0, price: 0, low_stock: 3, color: '', color_hex: '' };
+  const usedColors = state.products.filter((x) => x.color && !knownColor(x.color)).map((x) => x.color);
   openDialog(html`
     <form class="form" id="product-form">
       <h2 style="margin:0">${p ? 'Edit item' : 'Add item'}</h2>
@@ -856,7 +880,11 @@ function productDialog(p) {
         <label>Category<input name="category" value="${v.category}" maxlength="60" list="categories" autocomplete="off"></label>
         <label>Unit<input name="unit" value="${v.unit}" maxlength="20" list="units" autocomplete="off"></label>
       </div>
+      <label><span>Color <span class="muted">(optional)</span></span><span class="color-field">
+          <input name="color" value="${v.color}" maxlength="40" list="colors" autocomplete="off" placeholder="e.g. Red">
+          <input name="color_hex" type="color" value="${v.color_hex || '#cccccc'}" aria-label="Color shade" title="Choose the exact shade"></span></label>
       <label><span>SKU <span class="muted">(optional)</span></span><input name="sku" value="${v.sku}" maxlength="60" autocomplete="off"></label>
+      <datalist id="colors">${[...new Set([...Object.keys(COLORS), ...usedColors])].map((c) => html`<option value="${c}">`)}</datalist>
       <datalist id="categories">${categories.map((c) => html`<option value="${c}">`)}</datalist>
       <datalist id="units">${['pcs', 'set', 'pack', 'spool', 'g', 'ml'].map((u) => html`<option value="${u}">`)}</datalist>
       ${errorBox}
@@ -874,11 +902,23 @@ function productDialog(p) {
   };
   f.for_sale.addEventListener('change', sync);
   sync();
+  // The shade is kept only once the colour has one: picked by hand, a known colour, or saved before.
+  let shade = v.color_hex;
+  const syncColor = () => {
+    const known = knownColor(f.color.value);
+    if (known !== undefined) shade = COLORS[known];
+    if (!f.color.value.trim()) shade = '';
+    if (shade) f.color_hex.value = shade;
+    f.color_hex.hidden = !f.color.value.trim() || /multi|rainbow|clear|transparent/i.test(f.color.value);
+  };
+  f.color.addEventListener('input', syncColor);
+  f.color_hex.addEventListener('input', () => { shade = f.color_hex.value; });
+  syncColor();
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     submit(form, e.submitter ?? $('[type=submit]', form), async () => {
       const body = {
-        name: f.name.value, sku: f.sku.value, category: f.category.value, unit: f.unit.value, for_sale: f.for_sale.checked,
+        name: f.name.value, sku: f.sku.value, color: knownColor(f.color.value) ?? f.color.value, color_hex: f.color_hex.hidden ? '' : shade, category: f.category.value, unit: f.unit.value, for_sale: f.for_sale.checked,
         cost: toCents(f.cost.value), price: f.for_sale.checked ? toCents(f.price.value) : 0, low_stock: Number(f.low_stock.value),
       };
       if (p) await api('PUT', `/api/products/${p.id}`, body);
@@ -1024,6 +1064,14 @@ async function settingsView() {
           <div class="foot"><button class="primary" type="submit">Save settings</button></div>
         </form>
         <div class="form">
+        <section class="card form">
+          <h2 style="margin:0">Facebook Messenger <span class="tag ${s.messengerConnected ? 'ok' : ''}">${s.messengerConnected ? 'Connected' : 'Not set up'}</span></h2>
+          <p>When an order is agreed in a customer's chat on your Facebook Page, type it there like this. It is added here, and the order list is posted in the chat.</p>
+          <pre class="example">#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200
+2 Articulated Dragon Blue
+1 Name keychain ANA 80</pre>
+          <p class="muted">First line: name, phone, pickup or delivery, due date and deposit, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else needs its price at the end. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
+        </section>
         <form class="card form" id="password-form">
           <h2 style="margin:0">Account</h2>
           <p>Signed in as <b>${state.username}</b></p>

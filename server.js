@@ -8,6 +8,7 @@ const { dailyBackup } = require('./backups');
 const { openFile, openTurso } = require('./db');
 const { qrCode } = require('./qr');
 const { openStore, localDay, localTime } = require('./store');
+const { messengerFromEnv } = require('./messenger');
 
 const PUBLIC = path.join(__dirname, 'public');
 const STATIC = {
@@ -17,6 +18,23 @@ const STATIC = {
   '/logo.png': ['logo.png', 'image/png'],
   '/mark.png': ['mark.png', 'image/png'],
 };
+
+// The exact bytes sent, which Messenger's signature covers.
+function readRaw(req, limit = 1_000_000) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.pause();
+        reject(new AppError(413, 'That request is too large.'));
+      } else chunks.push(chunk);
+    });
+    req.on('error', reject);
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
 
 async function readJson(req) {
   // Requiring JSON stops other websites from submitting forms to this app.
@@ -77,7 +95,11 @@ function readCookies(req) {
 
 // The app runs in one of three ways, and refuses requests that do not fit:
 //   this computer only (default), the local network (lan), or the internet (publicUrl, HTTPS required).
-function createHandler(store, { lan = false, publicUrl = null, setupCode = '', proxyHops = 1, log = () => {} } = {}) {
+// messenger: the Facebook Messenger connection, or null. background: keeps work going after the response is sent.
+function createHandler(store, {
+  lan = false, publicUrl = null, setupCode = '', proxyHops = 1, log = () => {},
+  messenger = null, background = (work) => work.catch((err) => console.error(err)),
+} = {}) {
   const { auth } = store;
   const site = publicUrl && new URL(publicUrl);
   // The __Host- prefix makes browsers accept these cookies only over HTTPS and only from this exact site.
@@ -212,7 +234,7 @@ function createHandler(store, { lan = false, publicUrl = null, setupCode = '', p
     ['PUT', /^\/api\/orders\/(\d+)$/, ([id], body) => store.updateOrder(id, body)],
     ['POST', /^\/api\/orders\/(\d+)\/status$/, ([id], body) => store.setOrderStatus(id, body)],
     ['POST', /^\/api\/orders\/(\d+)\/complete$/, ([id], body) => store.completeOrder(id, body)],
-    ['GET', /^\/api\/settings$/, () => store.settings()],
+    ['GET', /^\/api\/settings$/, async () => ({ ...await store.settings(), messengerConnected: Boolean(messenger) })],
     ['PUT', /^\/api\/settings$/, (_, body) => store.saveSettings(body)],
   ];
 
@@ -232,6 +254,30 @@ function createHandler(store, { lan = false, publicUrl = null, setupCode = '', p
       const [file, type] = STATIC[url.pathname];
       res.writeHead(200, { 'Content-Type': type });
       res.end(fs.readFileSync(path.join(PUBLIC, file)));
+      return;
+    }
+
+    // Facebook Messenger calls this address. It proves itself with a signature, not a sign-in.
+    if (url.pathname === '/messenger/webhook') {
+      if (!messenger) throw new AppError(404, 'Not found.');
+      if (req.method === 'GET') {
+        const challenge = messenger.verify(url.searchParams);
+        if (!challenge) throw new AppError(403, 'Wrong verify token.');
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+        return res.end(challenge);
+      }
+      if (req.method !== 'POST') throw new AppError(405, 'Not allowed.');
+      const raw = await readRaw(req);
+      if (!messenger.validSignature(raw, req.headers['x-hub-signature-256'])) {
+        log(`Messenger: refused a delivery with a wrong signature from ${clientAddress(req)}`);
+        throw new AppError(403, 'Wrong signature.');
+      }
+      let body;
+      try { body = JSON.parse(raw.toString('utf8')); } catch { throw new AppError(400, 'Expected JSON.'); }
+      // Messenger wants an answer within seconds. Orders are made after this.
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('EVENT_RECEIVED');
+      background(messenger.receive(body));
       return;
     }
 
@@ -270,10 +316,10 @@ function createHandler(store, { lan = false, publicUrl = null, setupCode = '', p
     }
     if (req.method === 'GET' && url.pathname === '/export/inventory.csv') {
       const rows = (await store.products()).filter((p) => !p.archived).map((p) => [
-        p.name, p.sku, p.category, p.for_sale ? 'Product' : 'Supply', p.stock, p.unit, p.low_stock,
+        p.name, p.color, p.sku, p.category, p.for_sale ? 'Product' : 'Supply', p.stock, p.unit, p.low_stock,
         amount(p.cost), p.for_sale ? amount(p.price) : '', amount(p.stock * p.cost)]);
       return download(res, `3dhatch-inventory-${localDay()}.csv`, 'text/csv; charset=utf-8', toCsv([
-        ['Item', 'SKU', 'Category', 'Type', 'Stock', 'Unit', 'Low-stock level', 'Unit cost', 'Price', 'Stock value'],
+        ['Item', 'Color', 'SKU', 'Category', 'Type', 'Stock', 'Unit', 'Low-stock level', 'Unit cost', 'Price', 'Stock value'],
         ...rows]));
     }
     if (req.method === 'GET' && url.pathname === '/export/backup.db') {
@@ -346,7 +392,8 @@ async function main() {
   const store = await openStore(online ? openTurso(env.TURSO_DATABASE_URL, env.TURSO_AUTH_TOKEN) : openFile(path.join(dataDir, '3dhatch.db')));
 
   const log = publicUrl ? (message) => console.log(`${new Date().toISOString()} ${message}`) : () => {};
-  const server = createApp(store, { lan, publicUrl, setupCode: env.SETUP_CODE, proxyHops, log });
+  const messenger = publicUrl ? messengerFromEnv(store, env, console.log) : null;
+  const server = createApp(store, { lan, publicUrl, setupCode: env.SETUP_CODE, proxyHops, log, messenger });
   server.on('error', (err) => {
     if (err.code !== 'EADDRINUSE') throw err;
     console.error(`Port ${port} is already in use. 3DHatch may already be running: http://localhost:${port}`);

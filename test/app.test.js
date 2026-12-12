@@ -151,3 +151,14 @@ test('HTTP: JSON only, local host only, safe CSV, working backup', async (t) => 
     .get(`${base}/api/products`, { headers: { Host: 'evil.example' } }, (r) => { r.resume(); resolve(r.statusCode); }));
   assert.equal(status, 403);
 });
+
+test('an item keeps its color, and a shade is only kept with a color name', async () => {
+  const store = await freshStore();
+  const p = await store.createProduct(item({ color: ' Red ', color_hex: '#D22F2F' }));
+  assert.equal(p.color, 'Red');
+  assert.equal(p.color_hex, '#d22f2f');
+  const plain = await store.updateProduct(p.id, item({ color: '', color_hex: '#d22f2f' }));
+  assert.equal(plain.color_hex, '');
+  await assert.rejects(store.updateProduct(p.id, item({ color: 'Red', color_hex: 'red;x' })), /shade/);
+  assert.equal((await store.createProduct(item({ sku: 'OLD' }))).color, ''); // older apps send no color
+});
