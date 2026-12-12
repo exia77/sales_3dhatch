@@ -6,8 +6,8 @@
 //   1 Name keychain ANA 80
 //
 // The first line holds the details, separated by commas. Each other line (or each part after a ";") is an item:
-// a quantity, then the item's name and colour as in the inventory. Anything not in the inventory becomes a custom item:
-// at the price written at the end, or with its price left to set in the app.
+// a quantity, then the item's name and colour as in the inventory. Anything not in the inventory is added to it, at the price
+// written at the end, or with its price to set later. A line that starts with "custom" is a one-off item, kept out of the inventory.
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
@@ -63,6 +63,34 @@ function readDay(text, today, { past = false } = {}) {
   return null;
 }
 
+// The same common colours as the app's colour list, so a new item gets its colour and shade.
+const COLORS = {
+  White: '#f7f6f2', Black: '#1f1f1f', Gray: '#8c8f93', Silver: '#c3c6ca', Red: '#d22f2f', Orange: '#f27a0c',
+  Yellow: '#f9c623', Green: '#2f8f3e', 'Light green': '#8bc34a', Blue: '#1f5fc4', 'Light blue': '#62b3f2',
+  Navy: '#1d2f5e', Purple: '#7b3fa0', Pink: '#ec6fa5', Brown: '#7a5140', Beige: '#e6d3ae', Wood: '#b08a5a',
+  Gold: '#c9a227', Copper: '#b8703f', Clear: '', 'Glow in the dark': '#d4f5a0', Multicolor: '',
+};
+const SMALL = new Set(['a', 'an', 'and', 'for', 'in', 'of', 'on', 'or', 'the', 'to', 'with']);
+
+// "white samoyed dog" -> { name: 'Samoyed Dog', color: 'White', color_hex: '#f7f6f2' }. Words typed in capitals stay as typed.
+function newItem(text) {
+  let rest = text;
+  let color = '';
+  const byLength = Object.keys(COLORS).sort((a, b) => b.length - a.length);
+  for (const c of byLength) {
+    const at = new RegExp(`(^|\\s)${c.replace(/ /g, '\\s+')}(?=\\s|$)`, 'i');
+    if (at.test(rest) && rest.replace(at, ' ').trim()) {
+      color = c;
+      rest = rest.replace(at, ' ').replace(/\s+/g, ' ').trim();
+      break;
+    }
+  }
+  // Capitals for each word, except small words and short ones such as cm, and words already typed with capitals.
+  const big = (w, i) => (i === 0 ? /^[a-z]/.test(w) : /^[a-z]{3,}$/.test(w) && !SMALL.has(w));
+  const name = rest.split(' ').map((w, i) => (big(w, i) ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+  return { name: name.slice(0, 200), color, color_hex: COLORS[color] ?? '' };
+}
+
 const toCents = (text) => Math.round(Number(text.replace(/,/g, '')) * 100);
 
 // The details line: name, phone, pickup or delivery, due date, amount paid. Anything else goes in the note.
@@ -85,8 +113,8 @@ function readDetails(line, today, problems) {
   return out;
 }
 
-// One item line. Returns { product, qty, price } or { name, qty, price } for a custom item, or a problem.
-// A custom item with no price has price 0 and unpriced: true.
+// One item line. Returns { product, qty, price }, { fresh: { name, color, color_hex }, qty, price } for an item to add
+// to the inventory, { name, qty, price } for a one-off custom item, or a problem. With no price, price is 0 and unpriced is true.
 function readItem(line, products) {
   let text = line.replace(/^[-•*]\s*/, '').trim();
   let qty = 1;
@@ -95,6 +123,9 @@ function readItem(line, products) {
   if ((m = text.match(/^(\d{1,4})\s*(?:x|pcs?|pieces?)?\s+(.+)$/i))) [qty, text, first] = [Number(m[1]), m[2], true];
   else if ((m = text.match(/^(.+?)\s+(?:x\s*(\d{1,4})|(\d{1,4})\s*(?:x|pcs?|pieces?))$/i))) [text, qty] = [m[1], Number(m[2] ?? m[3])];
   if (qty < 1) return { problem: `"${line}": the quantity must be at least 1.` };
+  // "custom ..." is a one-off, such as a name keychain: it never matches or joins the inventory.
+  const oneOff = /^custom\s+\S/i.test(text);
+  if (oneOff) text = text.replace(/^custom\s+/i, '');
 
   // A price at the end: "₱80", "P80", "80", "@ 80".
   let price = null;
@@ -110,7 +141,7 @@ function readItem(line, products) {
   }
 
   const have = new Set(words(text));
-  const named = products.filter((p) => words(p.name).every((w) => have.has(w)));
+  const named = oneOff ? [] : products.filter((p) => words(p.name).every((w) => have.has(w)));
   const longest = Math.max(0, ...named.map((p) => words(p.name).length));
   const candidates = named.filter((p) => words(p.name).length === longest);
   const colored = candidates.filter((p) => p.color && words(p.color).every((w) => have.has(w)));
@@ -133,8 +164,8 @@ function readItem(line, products) {
   }
   if (price !== null && !marked && !first) return { problem: `"${line}": put the quantity first, like: 1 ${text} ${price / 100}. For ${price / 100} pieces, write: ${price / 100} ${text}.` };
   if (!text) return { problem: `"${line}": the item has no name.` };
-  if (price === null) return { name: text, qty, price: 0, unpriced: true };
-  return { name: text, qty, price };
+  const priced = price === null ? { price: 0, unpriced: true } : { price };
+  return oneOff ? { name: text, qty, ...priced } : { fresh: newItem(text), qty, ...priced };
 }
 
 // Reads a whole #order message (without the keyword). Returns { order, unpriced } ready for store.createOrder, or { problems }.
@@ -156,8 +187,10 @@ function readOrder(body, products, { today }) {
     if (item.problem) problems.push(item.problem);
     else if (item.product) items.push({ product_id: item.product.id, qty: item.qty, price: item.price, from_stock: item.product.stock >= item.qty });
     else {
-      items.push({ product_id: null, name: item.name.slice(0, 200), qty: item.qty, price: item.price });
-      if (item.unpriced) unpriced.push(item.name.slice(0, 200));
+      const fresh = item.fresh && { ...item.fresh, price: item.price };
+      const name = fresh ? (fresh.color ? `${fresh.name} (${fresh.color})` : fresh.name) : item.name.slice(0, 200);
+      items.push({ product_id: null, name, qty: item.qty, price: item.price, ...(fresh && { new_product: fresh }) });
+      if (item.unpriced) unpriced.push(name);
     }
   }
   const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
@@ -179,6 +212,6 @@ function readOrder(body, products, { today }) {
   };
 }
 
-const EXAMPLE = '#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200\n2 Articulated Dragon Blue\n1 Name keychain ANA 80';
+const EXAMPLE = '#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200\n2 Articulated Dragon Blue\n1 custom Name keychain ANA 80';
 
-module.exports = { readOrder, readDay, readItem, words, EXAMPLE };
+module.exports = { readOrder, readDay, readItem, newItem, words, EXAMPLE };

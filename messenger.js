@@ -168,8 +168,8 @@ function createMessenger(store, {
   const clip = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
 
   function summary(o, format) {
-    // Custom items typed without a price: their price is set later in the app.
-    const unpriced = (i) => !i.product_id && i.price === 0;
+    // Items typed without a price: their price is set later in the app.
+    const unpriced = (i) => i.price === 0;
     const toSet = o.items.some(unpriced);
     return [
       `Order ${orderNo(o.id)}${o.customer !== 'Messenger customer' ? ` for ${o.customer}` : ''}`,
@@ -180,7 +180,8 @@ function createMessenger(store, {
       o.ordered && o.ordered !== localDay() && `Ordered: ${new Date(`${o.ordered}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.due && `Needed by: ${new Date(`${o.due}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.delivery,
-      toSet && 'Not in Inventory: set the prices in the app.',
+      o.added?.length && `Added to Inventory: ${o.added.join(', ')}`,
+      toSet && 'Set the missing prices in the app.',
     ].filter(Boolean).join('\n');
   }
 

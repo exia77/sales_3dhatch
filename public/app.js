@@ -546,8 +546,8 @@ function dueTag(order) {
   return html`<span class="muted small">Due ${label}</span>`;
 }
 
-// Custom items added from Messenger without a price, still to be priced with Edit.
-const unpriced = (order) => (order.items ?? []).some((i) => !i.product_id && i.price === 0);
+// Items added from Messenger without a price, still to be priced in Inventory or with Edit.
+const unpriced = (order) => (order.items ?? []).some((i) => i.price === 0);
 
 function balanceText(order) {
   const left = order.total - order.paid;
@@ -850,7 +850,7 @@ async function inventoryView() {
             <td class="wide-only">${p.category || html`<span class="muted">None</span>`}</td>
             <td class="num stock">${!p.archived && isLow(p) && html`<span class="tag low">${p.stock ? 'Low' : 'Out'}</span> `}${p.stock.toLocaleString('en-PH')} ${p.unit}</td>
             <td class="num wide-only">${cash(p.cost)}</td>
-            <td class="num">${p.for_sale ? cash(p.price) : html`<span class="tag">Supply</span>`}</td>
+            <td class="num">${!p.for_sale ? html`<span class="tag">Supply</span>` : p.price ? cash(p.price) : html`<span class="tag low">Price to set</span>`}</td>
             <td class="actions">${p.archived
               ? html`<button data-act="restore" data-id="${p.id}" aria-label="Restore ${p.name}">Restore</button>`
               : html`<button data-act="stock" data-id="${p.id}" aria-label="Change stock of ${p.name}">Stock</button>
@@ -1075,8 +1075,8 @@ async function settingsView() {
           <p>When an order is agreed in a customer's chat on your Facebook Page, type it there like this. It is added here, and the order list is posted in the chat.</p>
           <pre class="example">#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200
 2 Articulated Dragon Blue
-1 Name keychain ANA 80</pre>
-          <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else is added as a custom item: put its price at the end, or set it later with Edit. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
+1 custom Name keychain ANA 80</pre>
+          <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else is added to Inventory: put its price at the end, or set it later in Inventory. Start a line with "custom" for a one-off, like a name keychain. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
         </section>
         <form class="card form" id="password-form">
           <h2 style="margin:0">Account</h2>

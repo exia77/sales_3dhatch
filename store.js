@@ -289,8 +289,9 @@ async function openStore(db, { now = () => new Date() } = {}) {
     return ordered;
   }
 
-  // overpaid: allow a deposit larger than the total while some custom items still have no price (from Messenger).
-  function orderFields(input, { overpaid = false } = {}) {
+  // From Messenger only: overpaid allows a deposit larger than the total while some items still have no price,
+  // and addProducts keeps each item's new_product, to add it to the inventory.
+  function orderFields(input, { overpaid = false, addProducts = false } = {}) {
     if (!Array.isArray(input.items) || !input.items.length) throw new AppError(400, 'Add at least one item to the order.');
     if (input.items.length > 100) throw new AppError(400, 'That is too many items for one order.');
     const items = input.items.map((item) => {
@@ -302,13 +303,18 @@ async function openStore(db, { now = () => new Date() } = {}) {
         price: money(item.price, 'Price'),
         cost: custom ? money(item.cost ?? 0, 'Cost') : 0,
         from_stock: !custom && item.from_stock ? 1 : 0,
+        new_product: custom && addProducts && item.new_product ? {
+          name: text(item.new_product.name, 'Name', { required: true }),
+          color: colorFields(item.new_product)[0],
+          color_hex: colorFields(item.new_product)[1],
+        } : null,
       };
     });
     const discount = money(input.discount ?? 0, 'Discount');
     const total = items.reduce((sum, i) => sum + i.price * i.qty, 0) - discount;
     if (total < 0) throw new AppError(400, 'The discount is larger than the order.');
     const paid = money(input.paid ?? 0, 'Amount paid');
-    const unpriced = items.some((i) => i.product_id === null && i.price === 0);
+    const unpriced = items.some((i) => i.price === 0);
     if (paid > total && !(overpaid && unpriced)) {
       throw new AppError(400, `The amount paid is larger than the order total.${unpriced ? ' Set the prices of the items first.' : ''}`);
     }
@@ -324,6 +330,40 @@ async function openStore(db, { now = () => new Date() } = {}) {
         discount, paid, total,
       },
     };
+  }
+
+  // When an item that had no price gets one, open orders that have it at no price get that price too.
+  async function fillPrice(q, p) {
+    const marks = OPEN.map(() => '?').join(', ');
+    const rows = await q.all(
+      `SELECT DISTINCT o.id FROM orders o JOIN order_items i ON i.order_id = o.id
+       WHERE i.product_id = ? AND i.price = 0 AND o.status IN (${marks})`, p.id, ...OPEN);
+    for (const { id } of rows) {
+      await q.run('UPDATE order_items SET price = ? WHERE order_id = ? AND product_id = ? AND price = 0', p.price, id, p.id);
+      await q.run('UPDATE orders SET total = (SELECT SUM(qty * price) FROM order_items WHERE order_id = ?) - discount WHERE id = ?', id, id);
+      await logEvent(q, id, `Price of ${itemName(p)} set from Inventory`);
+    }
+  }
+
+  // Adds the items an order named that are not in the inventory yet, once each, and points the order's lines at them.
+  async function addNewProducts(q, items) {
+    const made = new Map();
+    for (const i of items) {
+      if (!i.new_product) continue;
+      const { name, color, color_hex } = i.new_product;
+      const key = `${name}\n${color}`.toLowerCase();
+      if (!made.has(key)) {
+        const { id } = await q.run(
+          `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, color, color_hex, created_at)
+           VALUES (?, '', 'From Messenger', 'pcs', 1, 0, ?, 0, ?, ?, ?)`,
+          name, i.price, color, color_hex, now().toISOString(),
+        );
+        made.set(key, { id, name: itemName({ name, color }) });
+      }
+      i.product_id = made.get(key).id;
+      i.from_stock = 0;
+    }
+    return [...made.values()].map((p) => p.name);
   }
 
   // known: products already on the order, which stay valid even if they were removed from the shop since.
@@ -447,14 +487,16 @@ async function openStore(db, { now = () => new Date() } = {}) {
     async updateProduct(id, input) {
       const fields = productFields(input);
       return tx(async (q) => {
-        await product(q, id);
+        const before = await product(q, id);
         await q.run(
           `UPDATE products SET name = ?, sku = ?, category = ?, unit = ?, for_sale = ?, cost = ?, price = ?, low_stock = ?,
              color = ?, color_hex = ?
            WHERE id = ?`,
           ...fields, id,
         );
-        return product(q, id);
+        const after = await product(q, id);
+        if (!before.price && after.price) await fillPrice(q, after);
+        return after;
       });
     },
 
@@ -572,9 +614,10 @@ async function openStore(db, { now = () => new Date() } = {}) {
     order: (id) => order(db, id),
 
     // psid: the order was made from the shop's Messenger chat with this customer.
+    // Returns the order, with added: the names of items it added to the inventory.
     async createOrder(input, { psid = '', overpaid = false } = {}) {
       const ref = text(input.ref, 'Reference', { max: 500 }) || null; // Messenger's message ids are long
-      const { items, fields } = orderFields(input, { overpaid: Boolean(psid) && overpaid });
+      const { items, fields } = orderFields(input, { overpaid: Boolean(psid) && overpaid, addProducts: Boolean(psid) });
       return tx(async (q) => {
         const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
         if (existing) return order(q, existing.id);
@@ -582,9 +625,10 @@ async function openStore(db, { now = () => new Date() } = {}) {
         const columns = ['ref', 'created_at', 'status', 'psid', ...Object.keys(fields)];
         const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
           ref, now().toISOString(), 'new', psid, ...Object.values(fields));
+        const added = await addNewProducts(q, items);
         await saveOrderItems(q, id, items);
         await logEvent(q, id, psid ? 'Made from the Messenger chat' : 'Order created');
-        return order(q, id);
+        return { ...(await order(q, id)), added };
       });
     },
 
@@ -625,7 +669,9 @@ async function openStore(db, { now = () => new Date() } = {}) {
         if (input.expected_total !== undefined && input.expected_total !== current.total) {
           throw new AppError(409, 'This order changed since you opened it. Check the new total and try again.');
         }
-        if (current.paid > current.total) throw new AppError(409, 'The amount paid is more than the total. Edit the order and set the prices first.');
+        if (current.paid > current.total || (current.psid && current.items.some((i) => i.price === 0))) {
+          throw new AppError(409, 'Some items have no price yet. Set the prices first, in Inventory or with Edit.');
+        }
         const needed = new Map();
         const lines = [];
         for (const i of current.items) {

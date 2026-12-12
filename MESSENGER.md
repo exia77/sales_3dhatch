@@ -5,7 +5,7 @@ You keep chatting with customers on your Facebook Page as usual. When you have a
 ```
 #order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200
 2 Articulated Dragon Blue
-1 Name keychain ANA 80
+1 custom Name keychain ANA 80
 ```
 
 The app adds the order under **Orders > New**, and posts the order list in the chat:
@@ -43,7 +43,11 @@ This only works on the website version of the app (see [DEPLOY.md](DEPLOY.md)), 
 - `2 Articulated Dragon Blue`, `2x articulated dragons blue` and `blue articulated dragon x2` are all the same.
 - An item that only comes in one colour doesn't need the colour.
 - A different price agreed for an inventory item: `2 Articulated Dragon Blue ₱200`.
-- Anything not in your inventory is added as a custom item. Put its price at the end if you know it: `1 Name keychain ANA 80`. Without a price (`2 pcs fox`), it is added with **Price to set**: open the order in the app, choose **Edit**, and type the price before you complete it. Check the reply: an inventory item with a typo is also added this way.
+- Anything not in your inventory is **added to your inventory**, under the category *From Messenger*. A common colour in the line becomes its colour: `2 white samoyed dog` adds *Samoyed Dog*, colour *White*. Next time, the same words find that item.
+  - Put its price at the end if you know it: `2 pcs fox 120`.
+  - Without a price, it shows **Price to set** in Inventory and on the order. Set the price in **Inventory > Edit**, and open orders that have it get that price too. An order can't be completed while the amount paid is more than its total.
+  - Check the reply's **Added to Inventory** line: an inventory item with a typo is added as a new item too. Remove it in Inventory if so.
+- A one-off that should not go into your inventory, like a name keychain: start the line with `custom`, as in `1 custom Name keychain ANA 80`. Without a price, set it with **Edit** on the order.
 
 On a phone, you can put everything on one line with `;` between the parts: `#order Ana, pickup; 2 dragon blue; 1 egg planter`.
 

@@ -231,7 +231,7 @@ test('the request to Claude asks for the agreed answer format, and its answer is
 test('a typed order is added and listed in the chat, without Claude', async (t) => {
   const { store, deliver, customer, shopSays, sent } = await shop(t);
   await deliver([customer('2 blue po, and a keychain with my name')]);
-  await deliver([shopSays('#order Ana Reyes, 0917 123 4567, pickup, due 12/20/2026, dp 200\n2 dragons blue\n1 Name keychain ANA 80')]);
+  await deliver([shopSays('#order Ana Reyes, 0917 123 4567, pickup, due 12/20/2026, dp 200\n2 dragons blue\n1 custom Name keychain ANA 80')]);
   const [o] = await store.orders({ view: 'open' });
   assert.equal(o.customer, 'Ana Reyes');
   assert.equal(o.contact, '0917 123 4567');
@@ -261,17 +261,35 @@ test('a typed order with mistakes is not added, and the chat says what to fix', 
   ].join('\n'));
 });
 
-test('items not in the inventory are added with their price to set, and the deposit is kept', async (t) => {
+test('items not in the inventory are added to it, and a price set there reaches the order', async (t) => {
   const { store, deliver, shopSays, sent } = await shop(t);
-  await deliver([shopSays('#order Venus Lee, dp 695; 2 dragon blue; 2 pcs fox')]);
+  await deliver([shopSays('#order Venus Lee, dp 695; 2 dragon blue; 2 white samoyed dog; 1 samoyed dog white; 2 pcs fox 120; 1 custom vase')]);
   const [o] = await store.orders({ view: 'open' });
-  assert.deepEqual(o.items.map((i) => [i.name, i.qty, i.price]), [['Dragon (Blue)', 2, 25000], ['fox', 2, 0]]);
+  assert.deepEqual(o.items.map((i) => [i.name, i.qty, i.price]),
+    [['Dragon (Blue)', 2, 25000], ['Samoyed Dog (White)', 2, 0], ['Samoyed Dog (White)', 1, 0], ['Fox', 2, 12000], ['vase', 1, 0]]);
   assert.equal(o.paid, 69500);
-  assert.equal(sent[0].text, 'Order #0001 for Venus Lee\n2 × Dragon (Blue): ₱500.00\n2 × fox: price to set\nTotal so far: ₱500.00\nPaid: ₱695.00\nNot in Inventory: set the prices in the app.');
-  await assert.rejects(store.completeOrder(o.id, { payment: 'Cash' }), /set the prices first/);
-  await assert.rejects(store.updateOrder(o.id, { ...o, items: o.items.map((i) => ({ ...i })) }), /Set the prices of the items first/);
-  const priced = await store.updateOrder(o.id, { ...o, items: o.items.map((i) => ({ ...i, price: i.price || 15000 })) });
-  assert.equal(priced.total, 80000);
+  assert.equal(sent[0].text, [
+    'Order #0001 for Venus Lee', '2 × Dragon (Blue): ₱500.00', '2 × Samoyed Dog (White): price to set', '1 × Samoyed Dog (White): price to set',
+    '2 × Fox: ₱240.00', '1 × vase: price to set', 'Total so far: ₱740.00', 'Paid: ₱695.00',
+    'Added to Inventory: Samoyed Dog (White), Fox', 'Set the missing prices in the app.',
+  ].join('\n'));
+
+  const added = (await store.products()).filter((p) => p.category === 'From Messenger');
+  assert.deepEqual(added.map((p) => [p.name, p.color, p.color_hex, p.price, p.for_sale, p.stock]),
+    [['Fox', '', '', 12000, 1, 0], ['Samoyed Dog', 'White', '#f7f6f2', 0, 1, 0]]);
+  assert.ok(o.items.filter((i) => i.name !== 'vase').every((i) => i.product_id), 'the lines point at the inventory items');
+
+  // The next order finds the new item, and a price set in the inventory fills in the open order.
+  await deliver([shopSays('#order Mia; 1 white samoyed dog')]);
+  assert.equal((await store.products()).filter((p) => p.category === 'From Messenger').length, 2);
+  const dog = added.find((p) => p.name === 'Samoyed Dog');
+  await assert.rejects(store.completeOrder(o.id, { payment: 'Cash' }), /Set the prices first/);
+  await store.updateProduct(dog.id, { ...dog, price: 15000 });
+  const filled = await store.order(o.id);
+  assert.deepEqual(filled.items.map((i) => i.price), [25000, 15000, 15000, 12000, 0]);
+  assert.equal(filled.total, 50000 + 45000 + 24000);
+  assert.match(filled.events.at(-1).event, /Price of Samoyed Dog \(White\) set from Inventory/);
+  assert.equal((await store.orders({ view: 'open' })).find((x) => x.customer === 'Mia').total, 15000);
 });
 
 test('orders made in the app still cannot be paid beyond their total', async (t) => {
