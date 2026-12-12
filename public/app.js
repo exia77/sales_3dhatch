@@ -612,7 +612,22 @@ function board(rows) {
         ? html`<button class="primary" data-act="order-status" data-id="${o.id}" data-status="${NEXT[status][0]}" aria-label="${NEXT[status][1]}, order ${saleNo(o.id)}">${NEXT[status][1]}</button>`
         : html`<button class="primary" data-act="complete-order" data-id="${o.id}" aria-label="Complete order ${saleNo(o.id)}">Complete</button>`))
         : html`<p class="muted small lane-empty">Nothing here.</p>`}</section>`;
-  })}</div>`;
+  })}${owedLane(rows)}</div>`;
+}
+
+// Every open order that still has money to collect, soonest due first.
+function owedLane(rows) {
+  const owed = rows.filter((o) => unpriced(o) || o.total > o.paid)
+    .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999') || a.id - b.id);
+  const sum = owed.reduce((total, o) => total + Math.max(0, o.total - o.paid), 0);
+  return html`<section class="lane"><h2>Left to pay <span class="muted">${owed.length}</span></h2>
+    ${owed.length ? html`<div class="card owed">
+      ${sum > 0 && html`<p class="owed-sum"><span class="muted">To collect</span> <b class="num">${cash(sum)}</b></p>`}
+      <ul class="list">${owed.map((o) => html`<li>
+        <span><b>${o.customer}</b><br><span class="muted small">${saleNo(o.id)}, ${STATUS[o.status]}${o.due ? `, due ${dayLabel(o.due)}` : ''}</span></span>
+        <span class="owed-amount">${unpriced(o) ? html`<span class="tag low">Prices to set</span>` : html`<b class="num">${cash(o.total - o.paid)}</b>`}
+          <button type="button" class="link" data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></span></li>`)}</ul></div>`
+      : html`<p class="muted small lane-empty">Nothing left to collect.</p>`}</section>`;
 }
 
 const fromMessenger = (o) => o.psid && html`<span class="tag">Messenger</span>`;
