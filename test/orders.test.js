@@ -133,3 +133,28 @@ test('a database from before orders existed is upgraded and keeps its records', 
   await store.completeOrder(o.id, { payment: 'Cash' });
   assert.equal((await store.products())[0].stock, 1);
 });
+
+test('the order date starts as today, can be changed to an earlier day, and not to the future', async () => {
+  const { store, dragon } = await shop();
+  const { localDay } = require('../store');
+  const o = await store.createOrder({ customer: 'Ana', items: [line(dragon)] });
+  assert.equal(o.ordered, localDay());
+  const input = { customer: 'Ana', items: [line(dragon)] };
+  assert.equal((await store.updateOrder(o.id, input)).ordered, localDay()); // left as it was
+  const moved = await store.updateOrder(o.id, { ...input, ordered: '2026-01-05' });
+  assert.equal(moved.ordered, '2026-01-05');
+  assert.equal(moved.events.at(-1).event, 'Order date changed to 2026-01-05');
+  await assert.rejects(store.updateOrder(o.id, { ...input, ordered: '2999-01-01' }), /cannot be in the future/);
+  assert.equal((await store.createOrder({ customer: 'Ben', ordered: '2026-01-02', items: [line(dragon)] })).ordered, '2026-01-02');
+});
+
+test('orders made before order dates existed get the day they were added', async () => {
+  const db = openFile(':memory:');
+  const first = await openStore(db);
+  const p = await first.createProduct({ name: 'Dragon', sku: '', category: '', unit: 'pcs', for_sale: true, cost: 0, price: 100, low_stock: 0, stock: 1 });
+  const o = await first.createOrder({ customer: 'Ana', items: [{ product_id: p.id, qty: 1, price: 100 }] });
+  await db.run("UPDATE orders SET created_at = '2026-03-04T05:00:00.000Z'");
+  await db.run('ALTER TABLE orders DROP COLUMN ordered'); // as in a database from the last version
+  const again = await openStore(db);
+  assert.equal((await again.order(o.id)).ordered, require('../store').localDay(new Date('2026-03-04T05:00:00.000Z')));
+});

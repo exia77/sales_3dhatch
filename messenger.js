@@ -173,6 +173,7 @@ function createMessenger(store, {
       ...o.items.map((i) => `${i.qty} × ${i.name}: ${format(i.qty * i.price)}`),
       `Total: ${format(o.total)}`,
       o.paid > 0 && `Paid: ${format(o.paid)}, ${o.paid < o.total ? `${format(o.total - o.paid)} left to pay` : 'paid in full'}`,
+      o.ordered && o.ordered !== localDay() && `Ordered: ${new Date(`${o.ordered}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.due && `Needed by: ${new Date(`${o.due}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.delivery,
     ].filter(Boolean).join('\n');

@@ -55,7 +55,7 @@ test('dates are read in the usual ways, and always land on or after today', () =
 test('a whole order: details on the first line, then the items', () => {
   const { order } = readOrder('Ana Reyes, 0917-123-4567, Lalamove to 12 Rizal St, due Dec 20, paid 300, gift wrap\n1 Egg Planter; 2 articulated dragon red', products, { today: '2026-12-12' });
   assert.deepEqual(order, {
-    customer: 'Ana Reyes', contact: '0917-123-4567', delivery: 'Lalamove to 12 Rizal St', due: '2026-12-20', paid: 30000, note: 'gift wrap',
+    customer: 'Ana Reyes', contact: '0917-123-4567', delivery: 'Lalamove to 12 Rizal St', due: '2026-12-20', ordered: '', paid: 30000, note: 'gift wrap',
     items: [
       { product_id: 4, qty: 1, price: 18000, from_stock: true },
       { product_id: 2, qty: 2, price: 25000, from_stock: false },
@@ -75,4 +75,22 @@ test('an order with no items, or with problems, is not made', () => {
 test('a number at the end is a price only when the quantity comes first', () => {
   assert.match(item('Name keychain 3'), /put the quantity first/);
   assert.deepEqual(item('Name keychain ₱80'), ['Name keychain', 1, 8000]);
+});
+
+test('the order date is read as today or earlier', () => {
+  const today = '2026-12-12'; // a Saturday
+  const past = (t) => readDay(t, today, { past: true });
+  assert.equal(past('Dec 10'), '2026-12-10');
+  assert.equal(past('Dec 20'), '2025-12-20');
+  assert.equal(past('yesterday'), '2026-12-11');
+  assert.equal(past('kahapon'), '2026-12-11');
+  assert.equal(past('friday'), '2026-12-11');
+  assert.equal(past('saturday'), '2026-12-12');
+  assert.equal(past('today'), today);
+  assert.equal(past('Feb 29'), null); // neither 2026 nor 2025 has one
+  assert.equal(readDay('Feb 29', '2027-12-12'), '2028-02-29');
+  const { order } = readOrder('Ana, ordered Dec 10\n1 Egg Planter', products, { today });
+  assert.equal(order.ordered, '2026-12-10');
+  assert.deepEqual(readOrder('Ana, ordered 2027-01-01\n1 Egg Planter', products, { today }).problems,
+    ['"ordered 2027-01-01": write the date like Dec 10 or 12/10, today or earlier.']);
 });

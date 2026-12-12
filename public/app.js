@@ -349,8 +349,7 @@ async function dashboardView(tabName) {
   return {
     content: html`
       <div class="head"><h1>Dashboard</h1><div class="row">
-        <select id="period" aria-label="Period" class="auto">${['7', '14', '30', 'month'].map((v) => html`<option value="${v}" ${dashboard.period === v && html`selected`}>${PERIODS[v][0].toUpperCase() + PERIODS[v].slice(1)}</option>`)}</select>
-        <a class="btn primary" href="#sell">New sale</a></div></div>
+        <select id="period" aria-label="Period" class="auto">${['7', '14', '30', 'month'].map((v) => html`<option value="${v}" ${dashboard.period === v && html`selected`}>${PERIODS[v][0].toUpperCase() + PERIODS[v].slice(1)}</option>`)}</select></div></div>
       <nav class="tabs" aria-label="Dashboard">${Object.entries(TABS).map(([key, [label]]) => html`<a href="#dashboard/${key}" ${key === current && html`aria-current="page"`}>${label}</a>`)}</nav>
       ${!data.active.length && html`<div class="card start"><img src="/mark.png" alt=""><div><h2>Start with your first item</h2>
         <p>Add what you sell, plus supplies like filament. This page fills in as you record sales.</p></div>
@@ -627,7 +626,7 @@ function orderCard(o, buttons) {
 function closedOrders(rows) {
   return html`<div class="table">${rows.length ? html`<table class="stack">
     <thead><tr><th>Order</th><th>Ordered</th><th>Items</th><th>Customer</th><th class="num">Total</th><th><span hidden>Actions</span></th></tr></thead>
-    <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${when(o.created_at)}</td><td class="name">${itemList(o.items)}</td>
+    <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${dayLabel(o.ordered, { month: 'short', day: 'numeric', year: 'numeric' })}</td><td class="name">${itemList(o.items)}</td>
       <td>${o.customer}</td><td class="num amount">${cash(o.total)}</td>
       <td class="actions"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></td></tr>`)}</tbody></table>`
     : html`<p class="empty">${closedFilter.q ? 'No orders match your search.' : `No ${STATUS[closedFilter.view].toLowerCase()} orders yet.`}</p>`}</div>`;
@@ -638,7 +637,7 @@ async function orderDetails(id) {
   const open = OPEN.includes(o.status);
   const row = (label, value) => value && html`<div><span class="muted">${label}</span><span>${value}</span></div>`;
   openDialog(html`<div class="form">
-    <div><h2 style="margin:0">Order ${saleNo(o.id)}</h2><p class="muted small">Added ${when(o.created_at)}</p></div>
+    <div><h2 style="margin:0">Order ${saleNo(o.id)}</h2><p class="muted small">Ordered ${dayLabel(o.ordered, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</p></div>
     ${open ? html`<label>Status<select id="order-status">${['new', 'printing', 'ready'].map((s) => html`<option value="${s}" ${s === o.status && html`selected`}>${STATUS[s]}</option>`)}</select></label>`
       : html`<p><span class="tag ${o.status === 'done' ? 'ok' : 'low'}">${STATUS[o.status]}</span></p>`}
     <div class="scroll-x"><table class="lines"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Total</th></tr></thead>
@@ -674,7 +673,8 @@ async function orderDetails(id) {
 async function orderDialog(id) {
   const [o] = await Promise.all([id ? api('GET', `/api/orders/${id}`) : null, loadProducts()]);
   const sellable = state.products.filter((p) => !p.archived && p.for_sale);
-  const v = o ?? { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [] };
+  const today = dayKey(new Date());
+  const v = o ?? { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [], ordered: today };
   const ref = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   const lines = v.items.map((i) => ({ ...i, price: fromCents(i.price), cost: fromCents(i.cost) }));
 
@@ -690,9 +690,10 @@ async function orderDialog(id) {
       <button type="button" id="add-custom">Add custom item</button>
     </div>
     <div class="two">
+      <label>Order date<input name="ordered" type="date" value="${v.ordered}" max="${today}" required></label>
       <label><span>Due date <span class="muted">(optional)</span></span><input name="due" type="date" value="${v.due}"></label>
-      <label><span>Delivery <span class="muted">(optional)</span></span><input name="delivery" value="${v.delivery}" maxlength="200" placeholder="Pickup, or courier and tracking no." autocomplete="off"></label>
     </div>
+    <label><span>Delivery <span class="muted">(optional)</span></span><input name="delivery" value="${v.delivery}" maxlength="200" placeholder="Pickup, or courier and tracking no." autocomplete="off"></label>
     <div class="two">
       <label>Discount<input name="discount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${v.discount ? fromCents(v.discount) : ''}"></label>
       <label>Paid so far<input name="paid" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${v.paid ? fromCents(v.paid) : ''}"></label>
@@ -752,7 +753,7 @@ async function orderDialog(id) {
     e.preventDefault();
     submit(form, $('[type=submit]', form), async () => {
       const body = {
-        ref, customer: f.customer.value, contact: f.contact.value, due: f.due.value, delivery: f.delivery.value, note: f.note.value,
+        ref, customer: f.customer.value, contact: f.contact.value, ordered: f.ordered.value, due: f.due.value, delivery: f.delivery.value, note: f.note.value,
         discount: toCents(f.discount.value), paid: toCents(f.paid.value),
         items: lines.map((l) => ({ product_id: l.product_id, name: l.name, qty: Number(l.qty), price: toCents(l.price), cost: toCents(l.cost), from_stock: Boolean(l.from_stock) })),
       };
@@ -1070,7 +1071,7 @@ async function settingsView() {
           <pre class="example">#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200
 2 Articulated Dragon Blue
 1 Name keychain ANA 80</pre>
-          <p class="muted">First line: name, phone, pickup or delivery, due date and deposit, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else needs its price at the end. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
+          <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else needs its price at the end. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
         </section>
         <form class="card form" id="password-form">
           <h2 style="margin:0">Account</h2>

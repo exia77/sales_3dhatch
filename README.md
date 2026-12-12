@@ -23,7 +23,7 @@ It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to 
   - **From stock** takes the item out of stock when the order is completed. **Print to order** is for pieces you make for that order, so it needs no stock.
   - **Add custom item** is for one-off jobs that are not in your inventory.
   - A deposit counts in your sales only when the order is completed. To undo a completed order, void its sale.
-  - **New sale** (a button here and on the Dashboard) is for walk-in customers who buy on the spot. Choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed.
+  - **New sale** (the button at the top of this page) is for walk-in customers who buy on the spot. Choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed.
   - **Closed orders** lists completed and cancelled orders.
   - **Sales history** lists every sale, from New sale and from completed orders. Search it, reprint receipts, void a sale (this returns its stock) and export to CSV.
 - **Inventory**: add and edit items. Use **Stock** to add new stock, record used or damaged items, or correct a count. Every change is kept in the stock history. Untick "I sell this item" for supplies such as filament. Give an item a **Color** (pick a common one or type your own, then fine-tune the shade) and it shows beside the item here, on New sale and when adding to an order. Sell the same print in several colors by adding each color as its own item, so each has its own stock.

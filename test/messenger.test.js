@@ -297,3 +297,11 @@ test('the Messenger settings work without a Claude key', () => {
   assert.equal(messengerFromEnv({}, {}, (m) => logged.push(m)), null);
   assert.equal(logged.length, 2);
 });
+
+test('a typed order can say when it was ordered', async (t) => {
+  const { store, deliver, shopSays, sent } = await shop(t);
+  await deliver([shopSays('#order Ana, ordered 2026-01-05; 1 dragon blue')]);
+  const [o] = await store.orders({ view: 'open' });
+  assert.equal(o.ordered, '2026-01-05');
+  assert.match(sent[0].text, /\nOrdered: Mon, Jan 5$/);
+});

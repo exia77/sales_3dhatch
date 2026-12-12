@@ -34,6 +34,7 @@ This only works on the website version of the app (see [DEPLOY.md](DEPLOY.md)), 
 | Phone | `0917 123 4567` |
 | Pickup or delivery | `pickup`, `meetup at SM North`, `Lalamove to 12 Rizal St`, `J&T`, `LBC`, `COD` |
 | Due date | `due Dec 20`, `due 12/20`, `due Friday`, `due tomorrow` |
+| Order date, if not today | `ordered Dec 10`, `ordered yesterday`, `ordered 12/10` |
 | Deposit paid | `dp 200`, `paid 500`, `deposit 200` |
 | Anything else | goes in the order's note, like `gift wrap` |
 

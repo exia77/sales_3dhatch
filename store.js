@@ -170,6 +170,12 @@ async function prepare(db) {
   });
   // The Messenger customer an order was made for.
   await addColumns(db, 'orders', { psid: "TEXT NOT NULL DEFAULT ''" });
+  // The day the customer ordered (YYYY-MM-DD), which the owner can change. created_at stays the moment it was added.
+  if (await addColumns(db, 'orders', { ordered: "TEXT NOT NULL DEFAULT ''" })) {
+    for (const o of await db.all("SELECT id, created_at FROM orders WHERE ordered = ''")) {
+      await db.run('UPDATE orders SET ordered = ? WHERE id = ?', localDay(new Date(o.created_at)), o.id);
+    }
+  }
 }
 
 async function openStore(db, { now = () => new Date() } = {}) {
@@ -276,6 +282,13 @@ async function openStore(db, { now = () => new Date() } = {}) {
       now().toISOString())).id;
   }
 
+  // Empty means "leave it": today for a new order, unchanged for an edit.
+  function orderDay(value) {
+    const ordered = day(text(value, 'Order date'), 'Order date') ?? '';
+    if (ordered > localDay(now())) throw new AppError(400, 'The order date cannot be in the future.');
+    return ordered;
+  }
+
   function orderFields(input) {
     if (!Array.isArray(input.items) || !input.items.length) throw new AppError(400, 'Add at least one item to the order.');
     if (input.items.length > 100) throw new AppError(400, 'That is too many items for one order.');
@@ -301,6 +314,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
         customer: text(input.customer, 'Customer', { required: true, max: 120 }),
         contact: text(input.contact, 'Contact', { max: 120 }),
         due: day(text(input.due, 'Due date'), 'Due date') ?? '',
+        ordered: orderDay(input.ordered),
         delivery: text(input.delivery, 'Delivery'),
         note: text(input.note, 'Note', { max: 1000 }),
         discount, paid, total,
@@ -560,6 +574,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
       return tx(async (q) => {
         const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
         if (existing) return order(q, existing.id);
+        fields.ordered ||= localDay(now());
         const columns = ['ref', 'created_at', 'status', 'psid', ...Object.keys(fields)];
         const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
           ref, now().toISOString(), 'new', psid, ...Object.values(fields));
@@ -574,10 +589,12 @@ async function openStore(db, { now = () => new Date() } = {}) {
       return tx(async (q) => {
         const current = await order(q, id);
         mustBeOpen(current);
+        fields.ordered ||= current.ordered;
         await q.run(`UPDATE orders SET ${Object.keys(fields).map((f) => `${f} = ?`).join(', ')} WHERE id = ?`, ...Object.values(fields), id);
         await q.run('DELETE FROM order_items WHERE order_id = ?', id);
         await saveOrderItems(q, id, items, new Set(current.items.map((i) => i.product_id)));
         if (fields.paid !== current.paid) await logEvent(q, id, 'Payment updated');
+        if (fields.ordered !== current.ordered) await logEvent(q, id, `Order date changed to ${fields.ordered}`);
         return order(q, id);
       });
     },

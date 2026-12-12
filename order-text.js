@@ -28,21 +28,23 @@ const validDay = (y, m, d) => {
 };
 
 // "Dec 20", "20 December", "12/20", "2026-12-20", "today", "tomorrow", "Friday". today: YYYY-MM-DD.
-function readDay(text, today) {
+// past: the date is on or before today (when it was ordered), not on or after (when it is due).
+function readDay(text, today, { past = false } = {}) {
   const t = text.trim().toLowerCase().replace(/[,.]/g, ' ').replace(/\s+/g, ' ');
   const [ty, tm, td] = today.split('-').map(Number);
   const base = new Date(Date.UTC(ty, tm - 1, td));
   const plus = (days) => new Date(base.getTime() + days * 864e5).toISOString().slice(0, 10);
-  // Without a year, the next time that date comes round.
-  const upcoming = (m, d) => {
-    if (!validDay(ty, m, d) && !validDay(ty + 1, m, d)) return null;
-    const day = isoDay(ty, m, d);
-    return day >= today ? day : isoDay(ty + 1, m, d);
-  };
-  if (t === 'today') return today;
-  if (t === 'tomorrow' || t === 'bukas') return plus(1);
+  // Without a year, the next time that date comes round, or the last time when past.
+  const upcoming = (m, d) => (past ? [ty, ty - 1] : [ty, ty + 1])
+    .filter((y) => validDay(y, m, d)).map((y) => isoDay(y, m, d))
+    .find((day) => (past ? day <= today : day >= today)) ?? null;
+  if (t === 'today' || t === 'ngayon') return today;
+  if (!past && (t === 'tomorrow' || t === 'bukas')) return plus(1);
+  if (past && (t === 'yesterday' || t === 'kahapon')) return plus(-1);
   const weekday = WEEKDAYS.findIndex((w) => t.startsWith(w));
-  if (weekday >= 0 && /^[a-z]+$/.test(t)) return plus(((weekday - base.getUTCDay() + 7) % 7) || 7);
+  if (weekday >= 0 && /^[a-z]+$/.test(t)) {
+    return past ? plus(-((base.getUTCDay() - weekday + 7) % 7)) : plus(((weekday - base.getUTCDay() + 7) % 7) || 7);
+  }
   let m;
   if ((m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) return validDay(+m[1], +m[2], +m[3]) ? isoDay(+m[1], +m[2], +m[3]) : null;
   if ((m = t.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/))) {
@@ -64,10 +66,13 @@ const toCents = (text) => Math.round(Number(text.replace(/,/g, '')) * 100);
 
 // The details line: name, phone, pickup or delivery, due date, amount paid. Anything else goes in the note.
 function readDetails(line, today, problems) {
-  const out = { customer: '', contact: '', delivery: '', due: '', paid: 0, note: [] };
+  const out = { customer: '', contact: '', delivery: '', due: '', ordered: '', paid: 0, note: [] };
   for (const part of line.split(',').map((p) => p.trim()).filter(Boolean)) {
     let m;
-    if ((m = part.match(/^(?:due|need(?:ed)? by|by)\s*:?\s+(.+)$/i))) {
+    if ((m = part.match(/^(?:ordered|order date)\s*:?\s+(.+)$/i))) {
+      const day = readDay(m[1], today, { past: true });
+      if (day && day <= today) out.ordered = day; else problems.push(`"${part}": write the date like Dec 10 or 12/10, today or earlier.`);
+    } else if ((m = part.match(/^(?:due|need(?:ed)? by|by)\s*:?\s+(.+)$/i))) {
       const day = readDay(m[1], today);
       if (day) out.due = day; else problems.push(`"${part}": write the date like Dec 20 or 12/20.`);
     } else if ((m = part.match(PAID))) out.paid += toCents(m[2]);
@@ -157,6 +162,7 @@ function readOrder(body, products, { today }) {
       contact: info.contact.slice(0, 120) || 'Messenger',
       delivery: info.delivery.slice(0, 200),
       due: info.due,
+      ordered: info.ordered,
       paid: info.paid,
       note: info.note.join(', ').slice(0, 1000),
       items,
