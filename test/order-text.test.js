@@ -28,12 +28,14 @@ test('items are matched to the inventory by name and colour, in any order and ca
 test('unclear items are refused with a reason', () => {
   assert.match(item('2 Articulated Dragon'), /which one\? Blue, Red or Light blue/);
   assert.match(item('Articulated Dragon Blue 2'), /put the quantity first/);
-  assert.match(item('1 vase'), /not in the inventory/);
   assert.match(item('0 egg planter'), /at least 1/);
 });
 
-test('anything else with a price becomes a custom item', () => {
+test('anything else becomes a custom item, with its price or with the price to set', () => {
   assert.deepEqual(item('1 Name keychain ANA 80'), ['Name keychain ANA', 1, 8000]);
+  assert.deepEqual(item('2 pcs fox'), ['fox', 2, 0]);
+  assert.equal(readItem('2 pcs fox', products).unpriced, true);
+  assert.equal(readItem('1 Name keychain ANA 80', products).unpriced, undefined);
   assert.deepEqual(item('2 Lithophane 12x12 cm P1,250.50'), ['Lithophane 12x12 cm', 2, 125050]);
 });
 
@@ -70,6 +72,16 @@ test('an order with no items, or with problems, is not made', () => {
     ['"due someday": write the date like Dec 20 or 12/20.']);
   assert.deepEqual(readOrder('Ana, dp 500\n1 Egg Planter', products, { today: '2026-12-12' }).problems,
     ['The amount paid is more than the order total.']);
+});
+
+test('a deposit can be more than the total while some prices are still to be set', () => {
+  const read = readOrder('Venus Lee, ordered dec 7, due dec 18, dp 695; 1 Egg Planter; 2 white samoyed dog; 2 pcs fox', products, { today: '2026-12-12' });
+  assert.deepEqual(read.unpriced, ['white samoyed dog', 'fox']);
+  assert.equal(read.order.paid, 69500);
+  assert.deepEqual(read.order.items.slice(1), [
+    { product_id: null, name: 'white samoyed dog', qty: 2, price: 0 },
+    { product_id: null, name: 'fox', qty: 2, price: 0 },
+  ]);
 });
 
 test('a number at the end is a price only when the quantity comes first', () => {

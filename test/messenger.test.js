@@ -257,9 +257,27 @@ test('a typed order with mistakes is not added, and the chat says what to fix', 
   assert.equal(sent[0].text, [
     'Order not added. Fix these and send it again:',
     '• "2 dragon": which one? Blue or Red.',
-    '• "1 vase": not in the inventory. To add it as a custom item, put its price at the end, like: 1 vase 150.',
     '• "unicorn blue 3": put the quantity first, like: 1 unicorn blue 3. For 3 pieces, write: 3 unicorn blue.',
   ].join('\n'));
+});
+
+test('items not in the inventory are added with their price to set, and the deposit is kept', async (t) => {
+  const { store, deliver, shopSays, sent } = await shop(t);
+  await deliver([shopSays('#order Venus Lee, dp 695; 2 dragon blue; 2 pcs fox')]);
+  const [o] = await store.orders({ view: 'open' });
+  assert.deepEqual(o.items.map((i) => [i.name, i.qty, i.price]), [['Dragon (Blue)', 2, 25000], ['fox', 2, 0]]);
+  assert.equal(o.paid, 69500);
+  assert.equal(sent[0].text, 'Order #0001 for Venus Lee\n2 × Dragon (Blue): ₱500.00\n2 × fox: price to set\nTotal so far: ₱500.00\nPaid: ₱695.00\nNot in Inventory: set the prices in the app.');
+  await assert.rejects(store.completeOrder(o.id, { payment: 'Cash' }), /set the prices first/);
+  await assert.rejects(store.updateOrder(o.id, { ...o, items: o.items.map((i) => ({ ...i })) }), /Set the prices of the items first/);
+  const priced = await store.updateOrder(o.id, { ...o, items: o.items.map((i) => ({ ...i, price: i.price || 15000 })) });
+  assert.equal(priced.total, 80000);
+});
+
+test('orders made in the app still cannot be paid beyond their total', async (t) => {
+  const { store } = await shop(t);
+  await assert.rejects(store.createOrder({ customer: 'Walk-in', paid: 100, items: [{ name: 'Vase', qty: 1, price: 0 }] }, { overpaid: true }),
+    /larger than the order total/);
 });
 
 test('the keyword alone, without Claude, shows how to type an order', async (t) => {

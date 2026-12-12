@@ -6,7 +6,8 @@
 //   1 Name keychain ANA 80
 //
 // The first line holds the details, separated by commas. Each other line (or each part after a ";") is an item:
-// a quantity, then the item's name and colour as in the inventory. Anything not in the inventory needs a price at the end.
+// a quantity, then the item's name and colour as in the inventory. Anything not in the inventory becomes a custom item:
+// at the price written at the end, or with its price left to set in the app.
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
@@ -85,6 +86,7 @@ function readDetails(line, today, problems) {
 }
 
 // One item line. Returns { product, qty, price } or { name, qty, price } for a custom item, or a problem.
+// A custom item with no price has price 0 and unpriced: true.
 function readItem(line, products) {
   let text = line.replace(/^[-•*]\s*/, '').trim();
   let qty = 1;
@@ -130,12 +132,13 @@ function readItem(line, products) {
     return { product, qty, price: price ?? product.price };
   }
   if (price !== null && !marked && !first) return { problem: `"${line}": put the quantity first, like: 1 ${text} ${price / 100}. For ${price / 100} pieces, write: ${price / 100} ${text}.` };
-  if (price === null) return { problem: `"${line}": not in the inventory. To add it as a custom item, put its price at the end, like: 1 ${text} 150.` };
   if (!text) return { problem: `"${line}": the item has no name.` };
+  if (price === null) return { name: text, qty, price: 0, unpriced: true };
   return { name: text, qty, price };
 }
 
-// Reads a whole #order message (without the keyword). Returns { order } ready for store.createOrder, or { problems }.
+// Reads a whole #order message (without the keyword). Returns { order, unpriced } ready for store.createOrder, or { problems }.
+// unpriced: the names of custom items whose price is still to be set in the app.
 // Returns { empty: true } when there are no item lines, so the caller can show how to write one.
 function readOrder(body, products, { today }) {
   const lines = body.split(/\n|;/).map((l) => l.trim());
@@ -147,14 +150,19 @@ function readOrder(body, products, { today }) {
   const problems = [];
   const info = readDetails(details, today, problems);
   const items = [];
+  const unpriced = [];
   for (const line of itemLines) {
     const item = readItem(line, products);
     if (item.problem) problems.push(item.problem);
     else if (item.product) items.push({ product_id: item.product.id, qty: item.qty, price: item.price, from_stock: item.product.stock >= item.qty });
-    else items.push({ product_id: null, name: item.name.slice(0, 200), qty: item.qty, price: item.price });
+    else {
+      items.push({ product_id: null, name: item.name.slice(0, 200), qty: item.qty, price: item.price });
+      if (item.unpriced) unpriced.push(item.name.slice(0, 200));
+    }
   }
   const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
-  if (!problems.length && info.paid > total) problems.push('The amount paid is more than the order total.');
+  // Until every price is set, the deposit can be more than the total so far.
+  if (!problems.length && !unpriced.length && info.paid > total) problems.push('The amount paid is more than the order total.');
   if (problems.length) return { problems };
   return {
     order: {
@@ -167,6 +175,7 @@ function readOrder(body, products, { today }) {
       note: info.note.join(', ').slice(0, 1000),
       items,
     },
+    unpriced,
   };
 }
 

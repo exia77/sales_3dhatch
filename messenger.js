@@ -168,14 +168,19 @@ function createMessenger(store, {
   const clip = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
 
   function summary(o, format) {
+    // Custom items typed without a price: their price is set later in the app.
+    const unpriced = (i) => !i.product_id && i.price === 0;
+    const toSet = o.items.some(unpriced);
     return [
       `Order ${orderNo(o.id)}${o.customer !== 'Messenger customer' ? ` for ${o.customer}` : ''}`,
-      ...o.items.map((i) => `${i.qty} × ${i.name}: ${format(i.qty * i.price)}`),
-      `Total: ${format(o.total)}`,
-      o.paid > 0 && `Paid: ${format(o.paid)}, ${o.paid < o.total ? `${format(o.total - o.paid)} left to pay` : 'paid in full'}`,
+      ...o.items.map((i) => `${i.qty} × ${i.name}: ${unpriced(i) ? 'price to set' : format(i.qty * i.price)}`),
+      `${toSet ? 'Total so far' : 'Total'}: ${format(o.total)}`,
+      o.paid > 0 && (toSet ? `Paid: ${format(o.paid)}`
+        : `Paid: ${format(o.paid)}, ${o.paid < o.total ? `${format(o.total - o.paid)} left to pay` : 'paid in full'}`),
       o.ordered && o.ordered !== localDay() && `Ordered: ${new Date(`${o.ordered}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.due && `Needed by: ${new Date(`${o.due}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' })}`,
       o.delivery,
+      toSet && 'Not in Inventory: set the prices in the app.',
     ].filter(Boolean).join('\n');
   }
 
@@ -188,7 +193,7 @@ function createMessenger(store, {
       return post(psid, `Order not added. Fix these and send it again:\n${read.problems.map((p) => `• ${p}`).join('\n')}`);
     }
     try {
-      const o = await store.createOrder({ ...read.order, ref: `messenger:${mid}` }, { psid });
+      const o = await store.createOrder({ ...read.order, ref: `messenger:${mid}` }, { psid, overpaid: read.unpriced.length > 0 });
       log(`Messenger: order ${orderNo(o.id)} added from ${KEYWORD}.`);
       await post(psid, summary(o, format));
     } catch (err) {

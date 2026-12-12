@@ -289,7 +289,8 @@ async function openStore(db, { now = () => new Date() } = {}) {
     return ordered;
   }
 
-  function orderFields(input) {
+  // overpaid: allow a deposit larger than the total while some custom items still have no price (from Messenger).
+  function orderFields(input, { overpaid = false } = {}) {
     if (!Array.isArray(input.items) || !input.items.length) throw new AppError(400, 'Add at least one item to the order.');
     if (input.items.length > 100) throw new AppError(400, 'That is too many items for one order.');
     const items = input.items.map((item) => {
@@ -307,7 +308,10 @@ async function openStore(db, { now = () => new Date() } = {}) {
     const total = items.reduce((sum, i) => sum + i.price * i.qty, 0) - discount;
     if (total < 0) throw new AppError(400, 'The discount is larger than the order.');
     const paid = money(input.paid ?? 0, 'Amount paid');
-    if (paid > total) throw new AppError(400, 'The amount paid is larger than the order total.');
+    const unpriced = items.some((i) => i.product_id === null && i.price === 0);
+    if (paid > total && !(overpaid && unpriced)) {
+      throw new AppError(400, `The amount paid is larger than the order total.${unpriced ? ' Set the prices of the items first.' : ''}`);
+    }
     return {
       items,
       fields: {
@@ -568,9 +572,9 @@ async function openStore(db, { now = () => new Date() } = {}) {
     order: (id) => order(db, id),
 
     // psid: the order was made from the shop's Messenger chat with this customer.
-    async createOrder(input, { psid = '' } = {}) {
+    async createOrder(input, { psid = '', overpaid = false } = {}) {
       const ref = text(input.ref, 'Reference', { max: 500 }) || null; // Messenger's message ids are long
-      const { items, fields } = orderFields(input);
+      const { items, fields } = orderFields(input, { overpaid: Boolean(psid) && overpaid });
       return tx(async (q) => {
         const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
         if (existing) return order(q, existing.id);
@@ -621,6 +625,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
         if (input.expected_total !== undefined && input.expected_total !== current.total) {
           throw new AppError(409, 'This order changed since you opened it. Check the new total and try again.');
         }
+        if (current.paid > current.total) throw new AppError(409, 'The amount paid is more than the total. Edit the order and set the prices first.');
         const needed = new Map();
         const lines = [];
         for (const i of current.items) {

@@ -43,7 +43,7 @@ This only works on the website version of the app (see [DEPLOY.md](DEPLOY.md)), 
 - `2 Articulated Dragon Blue`, `2x articulated dragons blue` and `blue articulated dragon x2` are all the same.
 - An item that only comes in one colour doesn't need the colour.
 - A different price agreed for an inventory item: `2 Articulated Dragon Blue ₱200`.
-- Anything not in your inventory needs its price at the end: `1 Name keychain ANA 80`. It is added as a custom item.
+- Anything not in your inventory is added as a custom item. Put its price at the end if you know it: `1 Name keychain ANA 80`. Without a price (`2 pcs fox`), it is added with **Price to set**: open the order in the app, choose **Edit**, and type the price before you complete it. Check the reply: an inventory item with a typo is also added this way.
 
 On a phone, you can put everything on one line with `;` between the parts: `#order Ana, pickup; 2 dragon blue; 1 egg planter`.
 

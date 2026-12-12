@@ -546,8 +546,12 @@ function dueTag(order) {
   return html`<span class="muted small">Due ${label}</span>`;
 }
 
+// Custom items added from Messenger without a price, still to be priced with Edit.
+const unpriced = (order) => (order.items ?? []).some((i) => !i.product_id && i.price === 0);
+
 function balanceText(order) {
   const left = order.total - order.paid;
+  if (unpriced(order)) return 'Prices to set';
   if (!order.paid) return 'Not paid yet';
   return left > 0 ? `${cash(left)} left to pay` : 'Paid in full';
 }
@@ -612,12 +616,13 @@ function board(rows) {
 }
 
 const fromMessenger = (o) => o.psid && html`<span class="tag">Messenger</span>`;
+const priceTag = (o) => unpriced(o) && html`<span class="tag low">Price to set</span>`;
 
 function orderCard(o, buttons) {
   return html`<article class="card order">
     <div class="order-top"><b>${o.customer}</b><span class="muted small">${saleNo(o.id)}</span></div>
     <p>${itemList(o.items)}</p>
-    <div>${dueTag(o)} ${fromMessenger(o)}</div>
+    <div>${dueTag(o)} ${fromMessenger(o)} ${priceTag(o)}</div>
     <div class="order-top"><b class="num">${cash(o.total)}</b><span class="muted small">${balanceText(o)}</span></div>
     <div class="row"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button>${buttons}</div>
   </article>`;
@@ -1071,7 +1076,7 @@ async function settingsView() {
           <pre class="example">#order Ana Reyes, 0917 123 4567, pickup, due Dec 20, dp 200
 2 Articulated Dragon Blue
 1 Name keychain ANA 80</pre>
-          <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else needs its price at the end. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
+          <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else is added as a custom item: put its price at the end, or set it later with Edit. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
         </section>
         <form class="card form" id="password-form">
           <h2 style="margin:0">Account</h2>
