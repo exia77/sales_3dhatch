@@ -201,6 +201,7 @@ td.actions { text-align: right; white-space: nowrap; }
 .example { margin: 0; padding: 12px 14px; background: var(--page); border-radius: 10px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .order { display: grid; gap: 8px; padding: 14px 16px; }
 .order p, .order b { overflow-wrap: anywhere; }
+.order-note { margin: 0; font-size: 14px; background: var(--page); border-radius: 8px; padding: 6px 10px; white-space: pre-line; }
 .order-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
 .order .row button { flex: 1; white-space: nowrap; padding-inline: 10px; }
 .order-lines { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }

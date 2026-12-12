@@ -622,6 +622,7 @@ function orderCard(o, buttons) {
   return html`<article class="card order">
     <div class="order-top"><b>${o.customer}</b><span class="muted small">${saleNo(o.id)}</span></div>
     <p>${itemList(o.items)}</p>
+    ${o.note && html`<p class="order-note"><span class="muted">Note:</span> ${o.note}</p>`}
     <div>${dueTag(o)} ${fromMessenger(o)} ${priceTag(o)}</div>
     <div class="order-top"><b class="num">${cash(o.total)}</b><span class="muted small">${balanceText(o)}</span></div>
     <div class="row"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button>${buttons}</div>
@@ -631,7 +632,7 @@ function orderCard(o, buttons) {
 function closedOrders(rows) {
   return html`<div class="table">${rows.length ? html`<table class="stack">
     <thead><tr><th>Order</th><th>Ordered</th><th>Items</th><th>Customer</th><th class="num">Total</th><th><span hidden>Actions</span></th></tr></thead>
-    <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${dayLabel(o.ordered, { month: 'short', day: 'numeric', year: 'numeric' })}</td><td class="name">${itemList(o.items)}</td>
+    <tbody>${rows.map((o) => html`<tr><td class="sale-no">${saleNo(o.id)}</td><td>${dayLabel(o.ordered, { month: 'short', day: 'numeric', year: 'numeric' })}</td><td class="name">${itemList(o.items)}${o.note && html`<br><span class="muted small">Note: ${o.note}</span>`}</td>
       <td>${o.customer}</td><td class="num amount">${cash(o.total)}</td>
       <td class="actions"><button data-act="view-order" data-id="${o.id}" aria-label="View order ${saleNo(o.id)}">View</button></td></tr>`)}</tbody></table>`
     : html`<p class="empty">${closedFilter.q ? 'No orders match your search.' : `No ${STATUS[closedFilter.view].toLowerCase()} orders yet.`}</p>`}</div>`;
