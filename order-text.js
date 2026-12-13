@@ -8,6 +8,9 @@
 // The first line holds the details, separated by commas. Each other line (or each part after a ";") is an item:
 // a quantity, then the item's name and colour as in the inventory. Anything not in the inventory is added to it, at the price
 // written at the end, or with its price to set later. A line that starts with "custom" is a one-off item, kept out of the inventory.
+// Inventory items with no price written get their price from the inventory, at the bulk price for the pieces ordered.
+
+const { unitPrice, piecesOf } = require('./public/pricing');
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
@@ -160,7 +163,7 @@ function readItem(line, products) {
   if (product) {
     // A bare number after an inventory item is more likely a misplaced quantity than a price.
     if (price !== null && !marked) return { problem: `"${line}": put the quantity first, like: 2 ${text}. For a different price, write it as ₱${price / 100}.` };
-    return { product, qty, price: price ?? product.price };
+    return { product, qty, price: price ?? product.price, listed: price === null };
   }
   if (price !== null && !marked && !first) return { problem: `"${line}": put the quantity first, like: 1 ${text} ${price / 100}. For ${price / 100} pieces, write: ${price / 100} ${text}.` };
   if (!text) return { problem: `"${line}": the item has no name.` };
@@ -182,10 +185,14 @@ function readOrder(body, products, { today }) {
   const info = readDetails(details, today, problems);
   const items = [];
   const unpriced = [];
+  const listed = []; // [order item, read item] for the inventory items
   for (const line of itemLines) {
     const item = readItem(line, products);
     if (item.problem) problems.push(item.problem);
-    else if (item.product) items.push({ product_id: item.product.id, qty: item.qty, price: item.price, from_stock: item.product.stock >= item.qty });
+    else if (item.product) {
+      items.push({ product_id: item.product.id, qty: item.qty, price: item.price, from_stock: item.product.stock >= item.qty });
+      listed.push([items.at(-1), item]);
+    }
     else {
       const fresh = item.fresh && { ...item.fresh, price: item.price };
       const name = fresh ? (fresh.color ? `${fresh.name} (${fresh.color})` : fresh.name) : item.name.slice(0, 200);
@@ -193,6 +200,9 @@ function readOrder(body, products, { today }) {
       if (item.unpriced) unpriced.push(name);
     }
   }
+  // Pieces of one design count together across its lines and colours, for the bulk price.
+  const pieces = piecesOf(listed.map(([, read]) => read));
+  for (const [i, read] of listed) if (read.listed) i.price = unitPrice(read.product, pieces(read.product));
   const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
   // Until every price is set, the deposit can be more than the total so far.
   if (!problems.length && !unpriced.length && info.paid > total) problems.push('The amount paid is more than the order total.');

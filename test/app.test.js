@@ -162,3 +162,57 @@ test('an item keeps its color, and a shade is only kept with a color name', asyn
   await assert.rejects(store.updateProduct(p.id, item({ color: 'Red', color_hex: 'red;x' })), /shade/);
   assert.equal((await store.createProduct(item({ sku: 'OLD' }))).color, ''); // older apps send no color
 });
+
+// Bulk prices, as on the shop's price lists: ₱149, or ₱139 each for 5+, ₱129 each for 10+.
+const BULK = [{ min: 10, price: 12900 }, { min: 5, price: 13900 }];
+const bulkItem = (color, over = {}) => item({ name: 'Fluffy Tails', sku: '', color, price: 14900, cost: 4000, stock: 20, bulk_prices: BULK, ...over });
+
+test('a sale uses the bulk price, counting every colour of the same item together', async () => {
+  const store = await freshStore();
+  const red = await store.createProduct(bulkItem('Red'));
+  const blue = await store.createProduct(bulkItem('Blue'));
+  const other = await store.createProduct(item({ sku: 'X', price: 15000 }));
+  assert.deepEqual(red.bulk_prices, [{ min: 5, price: 13900 }, { min: 10, price: 12900 }]);
+
+  const four = await store.createSale({ items: [{ product_id: red.id, qty: 2 }, { product_id: blue.id, qty: 2 }, { product_id: other.id, qty: 9 }], payment: 'Cash' });
+  assert.deepEqual(four.items.map((i) => i.price), [14900, 14900, 15000]); // 4 pieces: no bulk price; other items have none
+
+  const five = await store.createSale({ items: [{ product_id: red.id, qty: 3 }, { product_id: blue.id, qty: 2 }], payment: 'Cash', expected_total: 5 * 13900 });
+  assert.deepEqual(five.items.map((i) => i.price), [13900, 13900]);
+  assert.equal(five.total, 69500);
+  assert.equal(five.total - five.cost, 69500 - 5 * 4000);
+
+  const ten = await store.createSale({ items: [{ product_id: red.id, qty: 10 }], payment: 'Cash', discount: 900 });
+  assert.equal(ten.total, 10 * 12900 - 900);
+  // A total worked out at the full price is refused, so the screen catches up.
+  await assert.rejects(store.createSale({ items: [{ product_id: blue.id, qty: 5 }], payment: 'Cash', expected_total: 5 * 14900 }), /price changed/);
+});
+
+test('bulk prices are checked, and kept only for items that are sold', async () => {
+  const store = await freshStore();
+  const bad = (bulk_prices) => store.createProduct(bulkItem('Red', { bulk_prices }));
+  await assert.rejects(bad([{ min: 5, price: 15900 }]), /higher than for fewer pieces/);
+  await assert.rejects(bad([{ min: 5, price: 13900 }, { min: 10, price: 14500 }]), /higher than for fewer pieces/);
+  await assert.rejects(bad([{ min: 5, price: 13900 }, { min: 5, price: 12900 }]), /two bulk prices for 5 pieces/);
+  await assert.rejects(bad([{ min: 1, price: 13900 }]), /at least 2/);
+  await assert.rejects(bad([{ min: 5, price: 0 }]), /Enter the price for 5\+ pieces/);
+  await assert.rejects(bad('5+ 139'), /bulk prices again/);
+  assert.equal((await store.products()).length, 0);
+
+  const supply = await store.createProduct(bulkItem('Red', { for_sale: false }));
+  assert.deepEqual(supply.bulk_prices, []);
+  const p = await store.createProduct(bulkItem('Red'));
+  const cleared = await store.updateProduct(p.id, { ...bulkItem('Red'), bulk_prices: [] });
+  assert.deepEqual(cleared.bulk_prices, []);
+  const plain = await store.createProduct(item({ sku: 'Y' })); // made without bulk prices, as before
+  assert.deepEqual(plain.bulk_prices, []);
+});
+
+test('an order item from Messenger priced later in Inventory gets its bulk price', async () => {
+  const store = await freshStore();
+  const o = await store.createOrder({ customer: 'Ana', items: [{ name: 'Santa', qty: 6, price: 0, new_product: { name: 'Santa' } }] }, { psid: '1' });
+  const santa = (await store.products()).find((p) => p.name === 'Santa');
+  await store.updateProduct(santa.id, { ...item({ name: 'Santa', sku: '', price: 15900 }), bulk_prices: [{ min: 5, price: 14900 }] });
+  const priced = await store.order(o.id);
+  assert.deepEqual([priced.items[0].price, priced.total], [14900, 6 * 14900]);
+});

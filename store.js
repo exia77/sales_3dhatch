@@ -4,6 +4,7 @@
 const { openFile, addColumns } = require('./db');
 const { createAuth } = require('./auth');
 const { AppError } = require('./errors');
+const { tiers, unitPrice, piecesOf } = require('./public/pricing');
 
 const DEFAULT_SETTINGS = {
   shopName: '3DHatch',
@@ -167,6 +168,8 @@ async function prepare(db) {
     // A colour name such as "Red", and the shade shown beside it ('' when none).
     color: "TEXT NOT NULL DEFAULT ''",
     color_hex: "TEXT NOT NULL DEFAULT ''",
+    // Lower prices for more pieces, as JSON: [{ "min": 5, "price": 13900 }] ('' when none).
+    bulk_prices: "TEXT NOT NULL DEFAULT ''",
   });
   // The Messenger customer an order was made for.
   await addColumns(db, 'orders', { psid: "TEXT NOT NULL DEFAULT ''" });
@@ -196,7 +199,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
   async function product(q, id) {
     const row = await q.get('SELECT * FROM products WHERE id = ?', id);
     if (!row || row.custom) throw new AppError(404, 'That item no longer exists.');
-    return row;
+    return withTiers(row);
   }
 
   async function move(q, productId, change, reason, { note = '', saleId = null } = {}) {
@@ -220,7 +223,26 @@ async function openStore(db, { now = () => new Date() } = {}) {
       forSale ? money(input.price, 'Price') : 0,
       int(input.low_stock, 'Low-stock level'),
       ...colorFields(input),
+      forSale ? bulkFields(input.bulk_prices ?? [], money(input.price, 'Price')) : '',
     ];
+  }
+
+  // Each bulk price is for a number of pieces or more, and more pieces never cost more each.
+  function bulkFields(list, price) {
+    if (!Array.isArray(list)) throw new AppError(400, 'Enter the bulk prices again.');
+    if (list.length > 10) throw new AppError(400, 'An item can have up to 10 bulk prices.');
+    const out = list.map((t) => ({
+      min: int(t?.min, 'The number of pieces for a bulk price', { min: 2 }),
+      price: money(t?.price, 'A bulk price'),
+    })).sort((a, b) => a.min - b.min);
+    let before = price;
+    for (const t of out) {
+      if (out.filter((x) => x.min === t.min).length > 1) throw new AppError(400, `There are two bulk prices for ${t.min} pieces.`);
+      if (!t.price) throw new AppError(400, `Enter the price for ${t.min}+ pieces.`);
+      if (before && t.price > before) throw new AppError(400, `The price for ${t.min}+ pieces is higher than for fewer pieces.`);
+      before = t.price;
+    }
+    return out.length ? JSON.stringify(out) : '';
   }
 
   function colorFields(input) {
@@ -260,6 +282,9 @@ async function openStore(db, { now = () => new Date() } = {}) {
     }
     return saleId;
   }
+
+  // Items as the app shows them: their bulk prices as a list, not the JSON text kept in the database.
+  const withTiers = (row) => ({ ...row, bulk_prices: tiers(row) });
 
   const logEvent = (q, orderId, event) =>
     q.run('INSERT INTO order_events (order_id, created_at, event) VALUES (?, ?, ?)', orderId, now().toISOString(), event);
@@ -339,7 +364,10 @@ async function openStore(db, { now = () => new Date() } = {}) {
       `SELECT DISTINCT o.id FROM orders o JOIN order_items i ON i.order_id = o.id
        WHERE i.product_id = ? AND i.price = 0 AND o.status IN (${marks})`, p.id, ...OPEN);
     for (const { id } of rows) {
-      await q.run('UPDATE order_items SET price = ? WHERE order_id = ? AND product_id = ? AND price = 0', p.price, id, p.id);
+      // At its bulk price, counting the pieces of the same design in the order.
+      const lines = await q.all('SELECT i.qty, x.name FROM order_items i JOIN products x ON x.id = i.product_id WHERE i.order_id = ?', id);
+      const pieces = piecesOf(lines.map((l) => ({ product: l, qty: l.qty })));
+      await q.run('UPDATE order_items SET price = ? WHERE order_id = ? AND product_id = ? AND price = 0', unitPrice(p, pieces(p)), id, p.id);
       await q.run('UPDATE orders SET total = (SELECT SUM(qty * price) FROM order_items WHERE order_id = ?) - discount WHERE id = ?', id, id);
       await logEvent(q, id, `Price of ${itemName(p)} set from Inventory`);
     }
@@ -468,15 +496,15 @@ async function openStore(db, { now = () => new Date() } = {}) {
       return settings();
     },
 
-    products: () => db.all('SELECT * FROM products ORDER BY name COLLATE NOCASE'),
+    products: async () => (await db.all('SELECT * FROM products ORDER BY name COLLATE NOCASE')).map(withTiers),
 
     async createProduct(input) {
       const fields = productFields(input);
       const opening = int(input.stock ?? 0, 'Opening stock');
       return tx(async (q) => {
         const { id } = await q.run(
-          `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, color, color_hex, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO products (name, sku, category, unit, for_sale, cost, price, low_stock, color, color_hex, bulk_prices, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ...fields, now().toISOString(),
         );
         if (opening) await move(q, id, opening, 'Opening stock');
@@ -490,7 +518,7 @@ async function openStore(db, { now = () => new Date() } = {}) {
         const before = await product(q, id);
         await q.run(
           `UPDATE products SET name = ?, sku = ?, category = ?, unit = ?, for_sale = ?, cost = ?, price = ?, low_stock = ?,
-             color = ?, color_hex = ?
+             color = ?, color_hex = ?, bulk_prices = ?
            WHERE id = ?`,
           ...fields, id,
         );
@@ -561,14 +589,16 @@ async function openStore(db, { now = () => new Date() } = {}) {
           if (p.stock < qty) throw new AppError(409, `Only ${p.stock} ${p.unit} of ${p.name} left in stock.`);
           return { p, qty };
         });
-        const total = lines.reduce((sum, { p, qty }) => sum + p.price * qty, 0) - discount;
+        const pieces = piecesOf(lines.map(({ p, qty }) => ({ product: p, qty })));
+        for (const line of lines) line.price = unitPrice(line.p, pieces(line.p));
+        const total = lines.reduce((sum, { price, qty }) => sum + price * qty, 0) - discount;
         if (total < 0) throw new AppError(400, 'The discount is larger than the sale.');
         if (input.expected_total !== undefined && input.expected_total !== total) {
           throw new AppError(409, 'A price changed since you started this sale. Check the new total and try again.');
         }
         const saleId = await recordSale(q, {
           ref, customer, payment, note, discount,
-          lines: lines.map(({ p, qty }) => ({ product_id: p.id, name: itemName(p), qty, price: p.price, cost: p.cost })),
+          lines: lines.map(({ p, qty, price }) => ({ product_id: p.id, name: itemName(p), qty, price, cost: p.cost })),
         });
         return sale(q, saleId);
       });

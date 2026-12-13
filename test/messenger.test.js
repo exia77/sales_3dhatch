@@ -128,6 +128,21 @@ test('with Claude, the keyword alone turns the chat into an order and lists it i
   assert.equal(sent[0].text, 'Order #0001 for Ana Reyes\n2 × Dragon (Blue): ₱500.00\n1 × Dragon (Red): ₱250.00\n1 × Name keychain "ANA": ₱80.00\nTotal: ₱830.00\nNeeded by: Sun, Dec 20\nPickup');
 });
 
+test('with Claude, catalog items get their bulk price, all colours counted together', async (t) => {
+  const { store, blue, red, deliver, customer, shopSays, asked } = await shop(t, {
+    answers: ({ blue, red }) => [{ orders: [order({ items: [{ item_id: blue.id, quantity: 2 }, { item_id: red.id, quantity: 3 }], custom_items: [] })], problem: '' }],
+  });
+  for (const p of [blue, red]) {
+    await store.updateProduct(p.id, { ...p, for_sale: true, bulk_prices: [{ min: 5, price: 22000 }, { min: 10, price: 20000 }] });
+  }
+  await deliver([customer(agreed[0]), shopSays(agreed[1]), customer(agreed[2])]);
+  await deliver([shopSays('#order')]);
+  assert.deepEqual(asked[0].products[0].bulk_prices, [{ min: 5, price: 22000 }, { min: 10, price: 20000 }]);
+  const [o] = await store.orders({ view: 'open' });
+  assert.deepEqual(o.items.map((i) => [i.name, i.qty, i.price]), [['Dragon (Blue)', 2, 22000], ['Dragon (Red)', 3, 22000]]);
+  assert.equal(o.total, 5 * 22000);
+});
+
 test('the app does not read its own order list back as the shop talking', async (t) => {
   const { store, deliver, customer, shopSays } = await shop(t, { claude: true });
   await deliver([customer('hi'), shopSays('#order')]);
@@ -212,7 +227,10 @@ test('the request to Claude asks for the agreed answer format, and its answer is
   };
   const ask = createClaude('sk-test', { fetch });
   const money = (c) => `₱${(c / 100).toFixed(2)}`;
-  const products = [{ id: 7, name: 'Dragon', color: 'Blue', price: 25000, stock: 2, cost: 4321 }];
+  const products = [
+    { id: 7, name: 'Dragon', color: 'Blue', price: 25000, stock: 2, cost: 4321 },
+    { id: 8, name: 'Santa', color: '', price: 15900, stock: 0, cost: 4321, bulk_prices: [{ min: 5, price: 14900 }, { min: 10, price: 13900 }] },
+  ];
   const result = await ask({ products, orders: [], money, note: 'due Friday', history: [{ role: 'customer', text: 'hi' }] });
   assert.deepEqual(result, { orders: [], problem: 'Nothing agreed.' });
   assert.equal(seen.url, 'https://api.anthropic.com/v1/messages');
@@ -220,7 +238,8 @@ test('the request to Claude asks for the agreed answer format, and its answer is
   assert.equal(seen.body.model, 'claude-opus-5-5');
   assert.equal(seen.body.fallbacks, 'default');
   assert.equal(seen.body.output_config.format.type, 'json_schema');
-  assert.match(seen.body.system[1].text, /7 \| Dragon \| Blue \| ₱250\.00 \| 2 in stock/);
+  assert.match(seen.body.system[1].text, /7 \| Dragon \| Blue \| ₱250\.00 \| - \| 2 in stock/);
+  assert.match(seen.body.system[1].text, /8 \| Santa \| - \| ₱159\.00 \| 5\+ pcs ₱149\.00 each, 10\+ pcs ₱139\.00 each \| none in stock/);
   assert.match(seen.body.system[1].text, /Shop's note: due Friday/);
   assert.doesNotMatch(JSON.stringify(seen.body), /4321|43\.21/); // what an item costs to make stays private
   assert.deepEqual(seen.body.messages, [{ role: 'user', content: 'The chat, oldest first:\n\nCustomer: hi' }]);

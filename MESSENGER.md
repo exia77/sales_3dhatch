@@ -42,6 +42,7 @@ This only works on the website version of the app (see [DEPLOY.md](DEPLOY.md)), 
 
 - `2 Articulated Dragon Blue`, `2x articulated dragons blue` and `blue articulated dragon x2` are all the same.
 - An item that only comes in one colour doesn't need the colour.
+- An inventory item gets its price from Inventory, with its bulk price when the order has enough pieces of it (all colors together).
 - A different price agreed for an inventory item: `2 Articulated Dragon Blue ₱200`.
 - Anything not in your inventory is **added to your inventory**, under the category *From Messenger*. A common colour in the line becomes its colour: `2 white samoyed dog` adds *Samoyed Dog*, colour *White*. Next time, the same words find that item.
   - Put its price at the end if you know it: `2 pcs fox 120`.

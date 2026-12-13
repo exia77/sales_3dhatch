@@ -5,6 +5,7 @@
 const crypto = require('node:crypto');
 const { localDay } = require('./store');
 const { readOrder, EXAMPLE } = require('./order-text');
+const { tiers, unitPrice, piecesOf } = require('./public/pricing');
 
 const GRAPH = 'https://graph.facebook.com/v27.0';
 const MODEL = 'claude-opus-5-5';
@@ -55,12 +56,13 @@ function context({ products, orders, money, note }) {
   const today = new Date().toLocaleDateString('en-PH', {
     timeZone: process.env.SHOP_TIMEZONE || undefined, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
   });
-  const catalog = products.map((p) => [p.id, p.name, p.color || '-', money(p.price), p.stock > 0 ? `${p.stock} in stock` : 'none in stock']
+  const bulk = (p) => tiers(p).map((t) => `${t.min}+ pcs ${money(t.price)} each`).join(', ') || '-';
+  const catalog = products.map((p) => [p.id, p.name, p.color || '-', money(p.price), bulk(p), p.stock > 0 ? `${p.stock} in stock` : 'none in stock']
     .join(' | '));
   const theirs = orders.map((o) => `${orderNo(o.id)}, ${o.status}: ${o.items.map((i) => `${i.qty} × ${i.name}`).join(', ')}`);
   return `Today is ${today} (${localDay()}).
 
-Catalog. Columns: item_id | name | color | price | stock
+Catalog. Columns: item_id | name | color | price | bulk prices | stock
 ${catalog.join('\n') || '(no items)'}
 
 This customer's orders:
@@ -202,19 +204,22 @@ function createMessenger(store, {
     }
   }
 
-  // Checks one order from Claude against the catalog, then saves it. Catalog items always get the catalog price.
+  // Checks one order from Claude against the catalog, then saves it. Catalog items always get the catalog price,
+  // at the bulk price for the pieces of that design in the order.
   async function save(psid, ref, proposed, products) {
     const byId = new Map(products.map((p) => [p.id, p]));
     const quantity = (qty) => {
       if (!Number.isInteger(qty) || qty < 1 || qty > 1000) throw new Error(`a quantity of ${qty} is not allowed`);
       return qty;
     };
+    const listed = (proposed.items ?? []).map(({ item_id: id, quantity: qty }) => {
+      const p = byId.get(id);
+      if (!p) throw new Error(`item ${id} is not in the inventory`);
+      return { product: p, qty: quantity(qty) };
+    });
+    const pieces = piecesOf(listed);
     const items = [
-      ...(proposed.items ?? []).map(({ item_id: id, quantity: qty }) => {
-        const p = byId.get(id);
-        if (!p) throw new Error(`item ${id} is not in the inventory`);
-        return { product_id: p.id, qty: quantity(qty), price: p.price, from_stock: p.stock >= qty };
-      }),
+      ...listed.map(({ product: p, qty }) => ({ product_id: p.id, qty, price: unitPrice(p, pieces(p)), from_stock: p.stock >= qty })),
       ...(proposed.custom_items ?? []).map(({ name, quantity: qty, unit_price: price }) => {
         if (!clip(name, 200)) throw new Error('a custom item has no name');
         if (typeof price !== 'number' || !(price >= 0) || price > 1_000_000) throw new Error(`the price of ${name} is not allowed`);

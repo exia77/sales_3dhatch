@@ -185,6 +185,7 @@ td.actions { text-align: right; white-space: nowrap; }
 .line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; padding: 10px 0; border-top: 1px solid var(--line); }
 .line:first-child { border-top: 0; padding-top: 0; }
 .line b { overflow-wrap: anywhere; }
+.line .full { grid-column: 1 / -1; }
 .qty { display: flex; gap: 4px; align-items: center; }
 .qty button { min-height: 34px; width: 36px; padding: 0; font-size: 18px; }
 .qty input { width: 62px; min-height: 34px; padding: 4px; text-align: center; }
@@ -211,6 +212,15 @@ td.actions { text-align: right; white-space: nowrap; }
 .order-lines { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .order-line { display: grid; grid-template-columns: 70px minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: 8px 10px; align-items: end; background: var(--page); border-radius: 12px; padding: 12px; }
 .order-line .wide { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.bulk { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px 14px; margin: 0; display: grid; gap: 10px; min-width: 0; }
+.bulk legend { font-weight: 600; padding: 0 4px; }
+.bulk p { margin: 0; }
+.bulk[hidden] { display: none; }
+.bulk-rows { display: grid; gap: 8px; }
+.bulk-rows:empty { display: none; }
+.bulk-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; align-items: end; }
+#add-bulk { justify-self: start; }
+.bulk-note { display: block; font-size: 13px; font-weight: 400; color: var(--muted); margin-top: 2px; }
 #add-item { flex: 1 1 200px; min-width: 0; }
 .lines { width: 100%; }
 .lines td, .lines th { padding: 7px 0; vertical-align: top; }

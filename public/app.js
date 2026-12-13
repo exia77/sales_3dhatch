@@ -58,6 +58,14 @@ const dayDate = (key) => { const [y, m, d] = key.split('-').map(Number); return 
 const dayLabel = (key, opts = { month: 'short', day: 'numeric' }) => dayDate(key).toLocaleDateString('en-PH', opts);
 const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const isLow = (p) => p.stock <= p.low_stock;
+// Bulk prices, from pricing.js: "5+ ₱139 · 10+ ₱129".
+const bulkList = (p) => Pricing.tiers(p).map((t) => `${t.min}+ ${cash(t.price)}`).join(' · ');
+// The next bulk price this many pieces could reach: "2 more for ₱129 each".
+function nextBulk(p, pieces) {
+  if (!p.price) return null;
+  const next = Pricing.tiers(p).find((t) => t.min > pieces);
+  return next && `${next.min - pieces} more for ${cash(next.price)} each`;
+}
 const methods = () => state.settings.paymentMethods.split(',').map((m) => m.trim());
 
 let toastTimer;
@@ -404,7 +412,10 @@ async function sellView() {
     mount() {
       const form = $('#cart');
       const discount = () => toCents(form.elements.discount.value);
-      const subtotal = () => [...state.cart].reduce((sum, [id, qty]) => sum + findProduct(id).price * qty, 0);
+      // Pieces of one design in the cart, all colours together, decide its bulk price.
+      const pieces = () => Pricing.piecesOf([...state.cart].map(([id, qty]) => ({ product: findProduct(id), qty })));
+      const priceOf = (p, count = pieces()) => Pricing.unitPrice(p, count(p));
+      const subtotal = () => { const count = pieces(); return [...state.cart].reduce((sum, [id, qty]) => sum + priceOf(findProduct(id), count) * qty, 0); };
 
       function drawProducts() {
         const q = $('#find').value.trim().toLowerCase();
@@ -413,6 +424,7 @@ async function sellView() {
           const left = p.stock - (state.cart.get(p.id) ?? 0);
           return html`<button type="button" class="product" data-add="${p.id}" ${left <= 0 && html`disabled`}>
             <b>${p.name}</b>${colorLabel(p)}<span class="small muted">${p.stock ? `${left} ${p.unit} left` : 'Out of stock'}</span>
+            ${Pricing.tiers(p).length > 0 && html`<span class="small muted">Bulk from ${Pricing.tiers(p)[0].min} ${p.unit}</span>`}
             <span class="price">${cash(p.price)}</span></button>`;
         }) : html`<p class="muted">No items match your search.</p>`);
       }
@@ -425,9 +437,13 @@ async function sellView() {
         $('#complete').disabled = !state.cart.size;
       }
       function drawLines() {
+        const count = pieces();
         put($('#lines'), state.cart.size ? [...state.cart].map(([id, qty]) => {
           const p = findProduct(id);
-          return html`<div class="line"><b>${p.name}</b><span class="num">${cash(p.price * qty)}</span>
+          const price = priceOf(p, count);
+          const next = nextBulk(p, count(p));
+          return html`<div class="line"><b>${p.name}${p.color && html` <span class="muted">(${p.color})</span>`}</b><span class="num">${cash(price * qty)}</span>
+            ${(price < p.price || next) && html`<span class="small muted full">${price < p.price && `Bulk price, ${cash(price)} each.`} ${next && `Add ${next}.`}</span>`}
             <span class="qty"><button type="button" data-step="-1" data-id="${id}" aria-label="One less ${p.name}">−</button>
             <input type="number" min="1" max="${p.stock}" step="1" value="${qty}" data-qty="${id}" aria-label="Quantity of ${p.name}">
             <button type="button" data-step="1" data-id="${id}" aria-label="One more ${p.name}" ${qty >= p.stock && html`disabled`}>+</button></span>
@@ -698,6 +714,14 @@ async function orderDialog(id) {
   const v = o ?? { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [], ordered: today };
   const ref = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   const lines = v.items.map((i) => ({ ...i, price: fromCents(i.price), cost: fromCents(i.cost) }));
+  // A product's price follows the price list, at the bulk price for the pieces of its design in the order,
+  // until a different price is typed. A saved line follows it if it was saved at the list price.
+  const productOf = (l) => l.product_id && findProduct(l.product_id);
+  const listPrices = () => {
+    const pieces = Pricing.piecesOf(lines.map((l) => ({ product: productOf(l), qty: l.qty })));
+    return lines.map((l) => productOf(l) && Pricing.unitPrice(productOf(l), pieces(productOf(l))));
+  };
+  listPrices().forEach((price, i) => { lines[i].auto = Boolean(lines[i].product_id) && price === toCents(lines[i].price); });
 
   openDialog(html`<form class="form" id="order-form" novalidate>
     <h2 style="margin:0">${o ? `Edit order ${saleNo(o.id)}` : 'New order'}</h2>
@@ -739,6 +763,7 @@ async function orderDialog(id) {
       ${l.product_id ? html`<b class="wide">${l.name}</b>` : html`<label class="wide">Custom item<input data-line="${i}" data-field="name" value="${l.name}" maxlength="200" autocomplete="off"></label>`}
       <label>Qty<input type="number" min="1" step="1" inputmode="numeric" data-line="${i}" data-field="qty" value="${l.qty}"></label>
       <label>Price each<input type="number" min="0" step="0.01" inputmode="decimal" data-line="${i}" data-field="price" value="${l.price}"></label>
+      ${productOf(l) && Pricing.tiers(productOf(l)).length > 0 && html`<span class="small muted wide">Bulk prices: ${bulkList(productOf(l))}</span>`}
       ${l.product_id
         ? html`<label>Source<select data-line="${i}" data-field="from_stock"><option value="1" ${l.from_stock ? html`selected` : ''}>From stock</option><option value="" ${l.from_stock ? '' : html`selected`}>Print to order</option></select></label>`
         : html`<label>Cost to make<input type="number" min="0" step="0.01" inputmode="decimal" data-line="${i}" data-field="cost" value="${l.cost}"></label>`}
@@ -746,22 +771,34 @@ async function orderDialog(id) {
       : html`<p class="muted">Add what the customer wants.</p>`);
     drawSum();
   };
+  // Updates the prices that follow the price list, after a quantity changes or a line is added or removed.
+  const reprice = () => {
+    listPrices().forEach((price, i) => {
+      if (!lines[i].auto) return;
+      lines[i].price = fromCents(price);
+      const input = $(`[data-line="${i}"][data-field=price]`, box);
+      if (input) input.value = lines[i].price;
+    });
+  };
   const update = (e) => {
     const { line: index, field } = e.target.dataset;
     if (index === undefined) return drawSum();
     lines[index][field] = field === 'from_stock' ? Boolean(e.target.value) : e.target.value;
+    if (field === 'price') lines[index].auto = false;
+    if (field === 'qty') reprice();
     drawSum();
   };
   form.addEventListener('input', update);
   box.addEventListener('click', (e) => {
     const b = e.target.closest('[data-remove]');
-    if (b) { lines.splice(Number(b.dataset.remove), 1); drawLines(); $('#add-item').focus(); }
+    if (b) { lines.splice(Number(b.dataset.remove), 1); reprice(); drawLines(); $('#add-item').focus(); }
   });
   $('#add-item').addEventListener('change', (e) => {
     const p = findProduct(Number(e.target.value));
     e.target.value = '';
     if (!p) return;
-    lines.push({ product_id: p.id, name: p.name, qty: 1, price: fromCents(p.price), cost: '', from_stock: p.stock > 0 });
+    lines.push({ product_id: p.id, name: p.name, qty: 1, price: fromCents(p.price), cost: '', from_stock: p.stock > 0, auto: true });
+    reprice();
     drawLines();
     $(`[data-line="${lines.length - 1}"][data-field=qty]`).select();
   });
@@ -866,7 +903,8 @@ async function inventoryView() {
             <td class="wide-only">${p.category || html`<span class="muted">None</span>`}</td>
             <td class="num stock">${!p.archived && isLow(p) && html`<span class="tag low">${p.stock ? 'Low' : 'Out'}</span> `}${p.stock.toLocaleString('en-PH')} ${p.unit}</td>
             <td class="num wide-only">${cash(p.cost)}</td>
-            <td class="num">${!p.for_sale ? html`<span class="tag">Supply</span>` : p.price ? cash(p.price) : html`<span class="tag low">Price to set</span>`}</td>
+            <td class="num">${!p.for_sale ? html`<span class="tag">Supply</span>` : p.price ? cash(p.price) : html`<span class="tag low">Price to set</span>`}
+              ${p.for_sale > 0 && p.price > 0 && Pricing.tiers(p).length > 0 && html`<span class="bulk-note">Bulk ${bulkList(p)}</span>`}</td>
             <td class="actions">${p.archived
               ? html`<button data-act="restore" data-id="${p.id}" aria-label="Restore ${p.name}">Restore</button>`
               : html`<button data-act="stock" data-id="${p.id}" aria-label="Change stock of ${p.name}">Stock</button>
@@ -882,7 +920,7 @@ async function inventoryView() {
 
 function productDialog(p) {
   const categories = [...new Set(state.products.map((x) => x.category).filter(Boolean))].sort();
-  const v = p ?? { name: '', sku: '', category: '', unit: 'pcs', for_sale: 1, cost: 0, price: 0, low_stock: 3, color: '', color_hex: '' };
+  const v = p ?? { name: '', sku: '', category: '', unit: 'pcs', for_sale: 1, cost: 0, price: 0, low_stock: 3, color: '', color_hex: '', bulk_prices: [] };
   const usedColors = state.products.filter((x) => x.color && !knownColor(x.color)).map((x) => x.color);
   openDialog(html`
     <form class="form" id="product-form">
@@ -894,6 +932,12 @@ function productDialog(p) {
         <label><span data-cost-label></span><input name="cost" type="number" min="0" max="10000000" step="0.01" inputmode="decimal" value="${p ? fromCents(v.cost) : ''}" placeholder="0.00"></label>
         <label data-price>Selling price<input name="price" type="number" min="0" max="10000000" step="0.01" inputmode="decimal" value="${p && v.for_sale ? fromCents(v.price) : ''}" placeholder="0.00"></label>
       </div>
+      <fieldset class="bulk" data-bulk>
+        <legend>Bulk prices <span class="muted">(optional)</span></legend>
+        <p class="muted small">A lower price each when a customer buys more, like 5 or more for ₱139 each. All colors of an item with the same name count together.</p>
+        <div class="bulk-rows" id="bulk-rows"></div>
+        <button type="button" id="add-bulk">Add bulk price</button>
+      </fieldset>
       <div class="two">
         ${!p && html`<label>Stock on hand<input name="stock" type="number" min="0" step="1" inputmode="numeric" placeholder="0"></label>`}
         <label>Warn me when stock reaches<input name="low_stock" type="number" min="0" step="1" inputmode="numeric" value="${v.low_stock}" required></label>
@@ -917,8 +961,27 @@ function productDialog(p) {
     </form>`);
   const form = $('#product-form');
   const f = form.elements;
+  const bulkRow = (t = { min: '', price: '' }) => html`<div class="bulk-row">
+    <label>Pieces or more<input type="number" min="2" step="1" inputmode="numeric" data-bulk-min value="${t.min}" placeholder="5"></label>
+    <label>Price each<input type="number" min="0" step="0.01" inputmode="decimal" data-bulk-price value="${t.price === '' ? '' : fromCents(t.price)}" placeholder="0.00"></label>
+    <button type="button" class="link" data-bulk-remove>Remove</button></div>`;
+  const bulkBox = $('#bulk-rows', form);
+  put(bulkBox, (v.bulk_prices ?? []).map(bulkRow));
+  $('#add-bulk', form).addEventListener('click', () => {
+    bulkBox.insertAdjacentHTML('beforeend', part(bulkRow()));
+    $('.bulk-row:last-child [data-bulk-min]', bulkBox).focus();
+  });
+  bulkBox.addEventListener('click', (e) => {
+    if (e.target.closest('[data-bulk-remove]')) { e.target.closest('.bulk-row').remove(); $('#add-bulk', form).focus(); }
+  });
+  // Rows left empty are ignored.
+  const bulkPrices = () => [...bulkBox.querySelectorAll('.bulk-row')]
+    .map((row) => [$('[data-bulk-min]', row).value.trim(), $('[data-bulk-price]', row).value.trim()])
+    .filter(([min, price]) => min || price)
+    .map(([min, price]) => ({ min: Number(min), price: toCents(price) }));
   const sync = () => {
     $('[data-price]', form).hidden = !f.for_sale.checked;
+    $('[data-bulk]', form).hidden = !f.for_sale.checked;
     f.price.required = f.for_sale.checked;
     $('[data-cost-label]', form).textContent = f.for_sale.checked ? 'Cost to make' : 'Cost per unit';
   };
@@ -942,6 +1005,7 @@ function productDialog(p) {
       const body = {
         name: f.name.value, sku: f.sku.value, color: knownColor(f.color.value) ?? f.color.value, color_hex: f.color_hex.hidden ? '' : shade, category: f.category.value, unit: f.unit.value, for_sale: f.for_sale.checked,
         cost: toCents(f.cost.value), price: f.for_sale.checked ? toCents(f.price.value) : 0, low_stock: Number(f.low_stock.value),
+        bulk_prices: f.for_sale.checked ? bulkPrices() : [],
       };
       if (p) await api('PUT', `/api/products/${p.id}`, body);
       else await api('POST', '/api/products', { ...body, stock: Number(f.stock.value) });

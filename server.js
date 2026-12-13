@@ -14,6 +14,7 @@ const PUBLIC = path.join(__dirname, 'public');
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/pricing.js': ['pricing.js', 'text/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/logo.png': ['logo.png', 'image/png'],
   '/mark.png': ['mark.png', 'image/png'],
@@ -317,9 +318,10 @@ function createHandler(store, {
     if (req.method === 'GET' && url.pathname === '/export/inventory.csv') {
       const rows = (await store.products()).filter((p) => !p.archived).map((p) => [
         p.name, p.color, p.sku, p.category, p.for_sale ? 'Product' : 'Supply', p.stock, p.unit, p.low_stock,
-        amount(p.cost), p.for_sale ? amount(p.price) : '', amount(p.stock * p.cost)]);
+        amount(p.cost), p.for_sale ? amount(p.price) : '', p.bulk_prices.map((t) => `${t.min}+ ${amount(t.price)}`).join('; '),
+        amount(p.stock * p.cost)]);
       return download(res, `3dhatch-inventory-${localDay()}.csv`, 'text/csv; charset=utf-8', toCsv([
-        ['Item', 'Color', 'SKU', 'Category', 'Type', 'Stock', 'Unit', 'Low-stock level', 'Unit cost', 'Price', 'Stock value'],
+        ['Item', 'Color', 'SKU', 'Category', 'Type', 'Stock', 'Unit', 'Low-stock level', 'Unit cost', 'Price', 'Bulk prices', 'Stock value'],
         ...rows]));
     }
     if (req.method === 'GET' && url.pathname === '/export/backup.db') {

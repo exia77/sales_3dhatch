@@ -120,3 +120,12 @@ test('the order date is read as today or earlier', () => {
   assert.deepEqual(readOrder('Ana, ordered 2027-01-01\n1 Egg Planter', products, { today }).problems,
     ['"ordered 2027-01-01": write the date like Dec 10 or 12/10, today or earlier.']);
 });
+
+test('inventory items get their bulk price, counting the colours of one item together', () => {
+  const bulk = [{ min: 5, price: 22000 }];
+  const withBulk = products.map((p) => (p.name === 'Articulated Dragon' ? { ...p, bulk_prices: bulk } : p));
+  const prices = (text) => readOrder(`Ana\n${text}`, withBulk, { today: '2026-12-12' }).order.items.map((i) => i.price);
+  assert.deepEqual(prices('2 articulated dragon blue\n2 articulated dragon red\n1 egg planter'), [25000, 25000, 18000]);
+  assert.deepEqual(prices('3 articulated dragon blue\n2 articulated dragon red\n1 egg planter'), [22000, 22000, 18000]);
+  assert.deepEqual(prices('3 articulated dragon blue\n2 articulated dragon red ₱240'), [22000, 24000]); // an agreed price stays
+});
