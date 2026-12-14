@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { localDay, localTime } = require('../store');
 const { createApp } = require('../server');
-const { freshStore } = require('./helper');
+const { freshDb, freshStore } = require('./helper');
+const { openStore } = require('../store');
 
 const item = (over = {}) => ({
   name: 'Dragon', sku: 'DRG', category: 'Toys', unit: 'pcs', for_sale: true, cost: 5000, price: 15000, low_stock: 2, stock: 10, ...over,
@@ -206,6 +207,39 @@ test('bulk prices are checked, and kept only for items that are sold', async () 
   assert.deepEqual(cleared.bulk_prices, []);
   const plain = await store.createProduct(item({ sku: 'Y' })); // made without bulk prices, as before
   assert.deepEqual(plain.bulk_prices, []);
+});
+
+test('the price lists add their bulk prices to the matching items once', async () => {
+  const db = await freshDb();
+  const first = await openStore(db);
+  const add = (name, color, price, over = {}) => first.createProduct(item({ name, color, sku: '', price, ...over }));
+  const pickleball = await add('Katinko Pickleball', '3g', 15900, { stock: 20 });
+  const holder = await add('Katinko Holder', '3g', 14900);
+  const santa = await add('Santa Keychain', 'Red', 15900);
+  const mine = await add('Fluffy Tails', 'Pink', 14900, { bulk_prices: [{ min: 3, price: 14000 }] });
+  const cheap = await add('Gingerbread Clicker', '', 10000); // cheaper than its list's bulk prices
+  const other = await add('Dragon', '', 15000);
+  // An app that already had these items when it got the price lists.
+  await db.run("DELETE FROM settings WHERE key = 'priceListsAdded'");
+  const store = await openStore(db);
+  const bulk = async (p) => (await store.products()).find((x) => x.id === p.id).bulk_prices.map((t) => [t.min, t.price / 100]);
+  assert.deepEqual(await bulk(pickleball), [[3, 155], [5, 149], [10, 145], [20, 139], [50, 129]]);
+  assert.deepEqual(await bulk(holder), [[3, 139], [6, 135], [12, 129], [20, 119], [50, 109]]);
+  assert.deepEqual(await bulk(santa), [[5, 149], [10, 139], [20, 129], [50, 119]]);
+  assert.deepEqual(await bulk(mine), [[3, 140]]); // bulk prices set by hand are kept
+  assert.deepEqual(await bulk(cheap), []);
+  assert.deepEqual(await bulk(other), []);
+  assert.equal((await store.settings()).priceListsAdded, undefined);
+
+  // 12 pickleball holders: ₱145 each.
+  const sale = await store.createSale({ items: [{ product_id: pickleball.id, qty: 12 }], payment: 'Cash' });
+  assert.equal(sale.total, 12 * 14500);
+
+  // Bulk prices removed in Inventory stay removed.
+  await store.updateProduct(santa.id, { ...item({ name: 'Santa Keychain', color: 'Red', sku: '', price: 15900 }), bulk_prices: [] });
+  assert.deepEqual(await bulk(santa), []);
+  await openStore(db);
+  assert.deepEqual(await bulk(santa), []);
 });
 
 test('an order item from Messenger priced later in Inventory gets its bulk price', async () => {

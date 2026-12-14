@@ -5,6 +5,7 @@ const { openFile, addColumns } = require('./db');
 const { createAuth } = require('./auth');
 const { AppError } = require('./errors');
 const { tiers, unitPrice, piecesOf } = require('./public/pricing');
+const { addPriceLists } = require('./price-lists');
 
 const DEFAULT_SETTINGS = {
   shopName: '3DHatch',
@@ -183,6 +184,8 @@ async function prepare(db) {
 
 async function openStore(db, { now = () => new Date() } = {}) {
   await prepare(db);
+  // The bulk prices from the shop's price lists, added once to the matching items. Not in prepare: backups use it too.
+  await addPriceLists(db);
   const auth = await createAuth(db, { now });
 
   async function tx(fn) {
@@ -253,8 +256,9 @@ async function openStore(db, { now = () => new Date() } = {}) {
   }
 
   async function settings() {
+    // Only the shop's own settings: the table also keeps notes for the app, such as that the price lists were added.
     const saved = Object.fromEntries((await db.all('SELECT key, value FROM settings')).map((r) => [r.key, r.value]));
-    return { ...DEFAULT_SETTINGS, ...saved };
+    return Object.fromEntries(Object.entries(DEFAULT_SETTINGS).map(([key, value]) => [key, saved[key] ?? value]));
   }
 
   async function sale(q, id) {
