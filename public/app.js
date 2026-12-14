@@ -715,13 +715,18 @@ async function orderDialog(id) {
   const ref = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   const lines = v.items.map((i) => ({ ...i, price: fromCents(i.price), cost: fromCents(i.cost) }));
   // A product's price follows the price list, at the bulk price for the pieces of its design in the order,
-  // until a different price is typed. A saved line follows it if it was saved at the list price.
+  // until a different price is typed. A saved line follows it if it was saved at the list price or at the
+  // regular price, so an order saved before its item had bulk prices gets them when edited.
   const productOf = (l) => l.product_id && findProduct(l.product_id);
   const listPrices = () => {
     const pieces = Pricing.piecesOf(lines.map((l) => ({ product: productOf(l), qty: l.qty })));
     return lines.map((l) => productOf(l) && Pricing.unitPrice(productOf(l), pieces(productOf(l))));
   };
-  listPrices().forEach((price, i) => { lines[i].auto = Boolean(lines[i].product_id) && price === toCents(lines[i].price); });
+  listPrices().forEach((price, i) => {
+    const p = productOf(lines[i]);
+    lines[i].auto = Boolean(p) && [price, p.price].includes(toCents(lines[i].price));
+    if (lines[i].auto) lines[i].price = fromCents(price);
+  });
 
   openDialog(html`<form class="form" id="order-form" novalidate>
     <h2 style="margin:0">${o ? `Edit order ${saleNo(o.id)}` : 'New order'}</h2>
