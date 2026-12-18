@@ -9,6 +9,7 @@ const { openFile, openTurso } = require('./db');
 const { qrCode } = require('./qr');
 const { openStore, localDay, localTime } = require('./store');
 const { messengerFromEnv } = require('./messenger');
+const { formsFromEnv } = require('./forms');
 
 const PUBLIC = path.join(__dirname, 'public');
 const STATIC = {
@@ -96,10 +97,11 @@ function readCookies(req) {
 
 // The app runs in one of three ways, and refuses requests that do not fit:
 //   this computer only (default), the local network (lan), or the internet (publicUrl, HTTPS required).
-// messenger: the Facebook Messenger connection, or null. background: keeps work going after the response is sent.
+// messenger: the Facebook Messenger connection, or null. forms: the Google Form connection, or null.
+// background: keeps work going after the response is sent.
 function createHandler(store, {
   lan = false, publicUrl = null, setupCode = '', proxyHops = 1, log = () => {},
-  messenger = null, background = (work) => work.catch((err) => console.error(err)),
+  messenger = null, forms = null, background = (work) => work.catch((err) => console.error(err)),
 } = {}) {
   const { auth } = store;
   const site = publicUrl && new URL(publicUrl);
@@ -219,6 +221,7 @@ function createHandler(store, {
     },
   };
 
+  const connected = { messengerConnected: Boolean(messenger), formsConnected: Boolean(forms) };
   const routes = [
     ['GET', /^\/api\/products$/, () => store.products()],
     ['POST', /^\/api\/products$/, (_, body) => store.createProduct(body)],
@@ -235,8 +238,11 @@ function createHandler(store, {
     ['PUT', /^\/api\/orders\/(\d+)$/, ([id], body) => store.updateOrder(id, body)],
     ['POST', /^\/api\/orders\/(\d+)\/status$/, ([id], body) => store.setOrderStatus(id, body)],
     ['POST', /^\/api\/orders\/(\d+)\/complete$/, ([id], body) => store.completeOrder(id, body)],
-    ['GET', /^\/api\/settings$/, async () => ({ ...await store.settings(), messengerConnected: Boolean(messenger) })],
-    ['PUT', /^\/api\/settings$/, (_, body) => store.saveSettings(body)],
+    ['GET', /^\/api\/requests$/, () => store.requests()],
+    ['POST', /^\/api\/requests\/(\d+)\/approve$/, ([id], body) => store.approveRequest(id, body)],
+    ['POST', /^\/api\/requests\/(\d+)\/reject$/, ([id], body) => store.rejectRequest(id, body)],
+    ['GET', /^\/api\/settings$/, async () => ({ ...await store.settings(), ...connected })],
+    ['PUT', /^\/api\/settings$/, async (_, body) => ({ ...await store.saveSettings(body), ...connected })],
   ];
 
   function download(res, name, type, body) {
@@ -280,6 +286,20 @@ function createHandler(store, {
       res.end('EVENT_RECEIVED');
       background(messenger.receive(body));
       return;
+    }
+
+    // The Google Form's script calls these. It proves itself with FORMS_SECRET, not a sign-in.
+    if (url.pathname.startsWith('/forms/')) {
+      if (!forms) throw new AppError(404, 'Not found.');
+      if (!forms.allowed(req.headers.authorization)) {
+        log(`Google Form: refused a call with a wrong key from ${clientAddress(req)}`);
+        throw new AppError(401, 'Wrong key. Copy FORMS_SECRET into the script again.');
+      }
+      const action = `${req.method} ${url.pathname}`;
+      if (action === 'POST /forms/requests') return sendJson(res, await forms.receive(await readJson(req)));
+      if (action === 'GET /forms/mail') return sendJson(res, await forms.mail());
+      if (action === 'POST /forms/mail/sent') return sendJson(res, await forms.sent(await readJson(req)));
+      throw new AppError(404, 'Not found.');
     }
 
     const cookies = readCookies(req);
@@ -395,7 +415,8 @@ async function main() {
 
   const log = publicUrl ? (message) => console.log(`${new Date().toISOString()} ${message}`) : () => {};
   const messenger = publicUrl ? messengerFromEnv(store, env, console.log) : null;
-  const server = createApp(store, { lan, publicUrl, setupCode: env.SETUP_CODE, proxyHops, log, messenger });
+  const forms = publicUrl ? formsFromEnv(store, env, console.log) : null;
+  const server = createApp(store, { lan, publicUrl, setupCode: env.SETUP_CODE, proxyHops, log, messenger, forms });
   server.on('error', (err) => {
     if (err.code !== 'EADDRINUSE') throw err;
     console.error(`Port ${port} is already in use. 3DHatch may already be running: http://localhost:${port}`);

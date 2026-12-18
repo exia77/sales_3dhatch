@@ -4,6 +4,7 @@ const { openTurso } = require('../db');
 const { createHandler, readPublicUrl } = require('../server');
 const { openStore } = require('../store');
 const { messengerFromEnv } = require('../messenger');
+const { formsFromEnv } = require('../forms');
 const { waitUntil } = require('@vercel/functions');
 
 // Vercel's clock is always UTC. Sales must be counted by the shop's own day.
@@ -23,6 +24,7 @@ async function start() {
   return createHandler(store, {
     publicUrl: readPublicUrl(address), setupCode: env.SETUP_CODE, log,
     messenger: messengerFromEnv(store, env, log),
+    forms: formsFromEnv(store, env, log),
     // Vercel stops a function once it has answered, unless told to wait for the remaining work.
     background: (work) => waitUntil(work.catch((err) => console.error(err))),
   });

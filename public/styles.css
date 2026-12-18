@@ -208,6 +208,8 @@ td.actions { text-align: right; white-space: nowrap; }
 .order p, .order b { overflow-wrap: anywhere; }
 .order-note { margin: 0; font-size: 14px; background: var(--page); border-radius: 8px; padding: 6px 10px; white-space: pre-line; }
 .order-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.requests { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; align-items: start; }
+.tabs .count { display: inline-block; min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--danger-soft); color: var(--danger); font-size: 12px; font-weight: 700; text-align: center; }
 .order .row button { flex: 1; white-space: nowrap; padding-inline: 10px; }
 .order-lines { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .order-line { display: grid; grid-template-columns: 70px minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: 8px 10px; align-items: end; background: var(--page); border-radius: 12px; padding: 12px; }

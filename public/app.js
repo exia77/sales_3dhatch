@@ -572,18 +572,26 @@ function balanceText(order) {
   return left > 0 ? `${cash(left)} left to pay` : 'Paid in full';
 }
 
-const ORDER_TABS = { open: ['Open orders', () => orderList(openFilter)], closed: ['Closed orders', () => orderList(closedFilter)], sales: ['Sales history', salesHistory] };
+const ORDER_TABS = {
+  open: ['Open orders', () => orderList(openFilter)],
+  requests: ['Requests', () => requestList()],
+  closed: ['Closed orders', () => orderList(closedFilter)],
+  sales: ['Sales history', salesHistory],
+};
 
 async function ordersView(tabName) {
-  await loadProducts();
-  const current = Object.hasOwn(ORDER_TABS, tabName ?? '') ? tabName : 'open';
+  [state.requests] = await Promise.all([api('GET', '/api/requests'), loadProducts()]);
+  const waiting = state.requests.length;
+  // The Requests tab is there once the Google Form is connected, or while requests are waiting.
+  const tabs = Object.entries(ORDER_TABS).filter(([key]) => key !== 'requests' || state.settings.formsConnected || waiting);
+  const current = tabs.some(([key]) => key === tabName) ? tabName : 'open';
   const tab = ORDER_TABS[current][1]();
   return {
     content: html`
       <div class="head"><h1>Orders</h1>${current === 'sales'
         ? html`<div class="row"><a class="btn" id="export">Export CSV</a><a class="btn primary" href="#sell">New sale</a></div>`
         : html`<div class="row"><a class="btn" href="#sell">New sale</a><button class="primary" data-act="new-order">New order</button></div>`}</div>
-      <nav class="tabs" aria-label="Orders">${Object.entries(ORDER_TABS).map(([key, [label]]) => html`<a href="#orders${key === 'open' ? '' : `/${key}`}" ${key === current && html`aria-current="page"`}>${label}</a>`)}</nav>
+      <nav class="tabs" aria-label="Orders">${tabs.map(([key, [label]]) => html`<a href="#orders${key === 'open' ? '' : `/${key}`}" ${key === current && html`aria-current="page"`}>${label}${key === 'requests' && waiting > 0 && html` <span class="count">${waiting}</span>`}</a>`)}</nav>
       ${tab.content}`,
     mount: tab.mount,
   };
@@ -613,6 +621,53 @@ function orderList(filter) {
       await load();
     },
   };
+}
+
+// Order requests from the Google Form, waiting to be approved or rejected. Oldest first.
+function requestList() {
+  const rows = state.requests;
+  return {
+    content: rows.length ? html`<div class="requests">${rows.map(requestCard)}</div>`
+      : html`<div class="card empty"><img src="/mark.png" alt=""><h2>No requests waiting</h2>
+        <p>${state.settings.formsConnected ? 'When a customer sends your Google order form, it waits here until you approve or reject it.'
+          : 'GOOGLE-FORM.md explains how to connect a Google Form.'}</p></div>`,
+  };
+}
+
+function requestCard(r) {
+  return html`<article class="card order">
+    <div class="order-top"><b>${r.customer}</b><span class="muted small">${when(r.submitted_at)}</span></div>
+    <p class="order-note"><span class="muted">Asked for:</span>
+${r.items}</p>
+    ${r.note && html`<p class="order-note"><span class="muted">Note:</span> ${r.note}</p>`}
+    ${(r.phone || r.email) && html`<p class="small" style="margin:0;overflow-wrap:anywhere">${[r.phone, r.email].filter(Boolean).join(' · ')}</p>`}
+    <div>${r.due ? html`<span class="muted small">Needed by ${dayLabel(r.due, { weekday: 'short', month: 'short', day: 'numeric' })}</span>` : html`<span class="muted small">No date given</span>`}
+      ${r.delivery && html`<span class="tag">${r.delivery}</span>`}</div>
+    <div class="row"><button data-act="reject-request" data-id="${r.id}" aria-label="Reject the request from ${r.customer}">Reject</button>
+      <button class="primary" data-act="approve-request" data-id="${r.id}" aria-label="Review and approve the request from ${r.customer}">Review and approve</button></div>
+  </article>`;
+}
+
+function rejectDialog(r) {
+  openDialog(html`<form class="form" id="reject-form">
+    <h2 style="margin:0">Reject the request from ${r.customer}?</h2>
+    <p class="order-note"><span class="muted">Asked for:</span>
+${r.items}</p>
+    <label><span>Reason <span class="muted">(optional${r.email ? ', included in the email' : ''})</span></span>
+      <textarea name="reason" maxlength="500" rows="3" placeholder="For example: we are fully booked until January."></textarea></label>
+    <p class="muted small">${r.email ? `${r.customer} gets an email that the order cannot be taken.` : 'They gave no email address, so let them know yourself.'} It cannot be undone.</p>
+    ${errorBox}
+    <div class="foot"><button type="button" data-close>Go back</button><button class="danger" type="submit">Reject request</button></div></form>`);
+  const form = $('#reject-form');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submit(form, $('[type=submit]', form), async () => {
+      await api('POST', `/api/requests/${r.id}/reject`, { reason: form.elements.reason.value });
+      dialog.close();
+      await render();
+      toast('Request rejected');
+    });
+  });
 }
 
 function board(rows) {
@@ -646,7 +701,7 @@ function owedLane(rows) {
       : html`<p class="muted small lane-empty">Nothing left to collect.</p>`}</section>`;
 }
 
-const fromMessenger = (o) => o.psid && html`<span class="tag">Messenger</span>`;
+const fromMessenger = (o) => (o.psid ? html`<span class="tag">Messenger</span>` : o.ref?.startsWith('form:') && html`<span class="tag">Order form</span>`);
 const priceTag = (o) => unpriced(o) && html`<span class="tag low">Price to set</span>`;
 
 function orderCard(o, buttons) {
@@ -707,11 +762,16 @@ async function orderDetails(id) {
   });
 }
 
-async function orderDialog(id) {
+// request: a request from the Google Form to approve. The order starts from its details, with what the customer
+// asked for in the note, and the shop adds the items.
+async function orderDialog(id, { request: r = null } = {}) {
   const [o] = await Promise.all([id ? api('GET', `/api/orders/${id}`) : null, loadProducts()]);
   const sellable = state.products.filter((p) => !p.archived && p.for_sale);
   const today = dayKey(new Date());
-  const v = o ?? { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [], ordered: today };
+  const asked = r && [`Asked for:\n${r.items}`, r.note].filter(Boolean).join('\n\n').slice(0, 1000);
+  const v = o ?? (r
+    ? { customer: r.customer, contact: [r.phone, r.email].filter(Boolean).join(', ').slice(0, 120), due: r.due, delivery: r.delivery, note: asked, discount: 0, paid: 0, items: [], ordered: r.day }
+    : { customer: '', contact: '', due: '', delivery: '', note: '', discount: 0, paid: 0, items: [], ordered: today });
   const ref = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   const lines = v.items.map((i) => ({ ...i, price: fromCents(i.price), cost: fromCents(i.cost) }));
   // A product's price follows the price list, at the bulk price for the pieces of its design in the order,
@@ -729,7 +789,9 @@ async function orderDialog(id) {
   });
 
   openDialog(html`<form class="form" id="order-form" novalidate>
-    <h2 style="margin:0">${o ? `Edit order ${saleNo(o.id)}` : 'New order'}</h2>
+    <h2 style="margin:0">${o ? `Edit order ${saleNo(o.id)}` : r ? `Approve the request from ${r.customer}` : 'New order'}</h2>
+    ${r && html`<p class="order-note"><span class="muted">Asked for:</span>\n${r.items}</p>
+      <p class="muted small" style="margin:0">Add these items below, set the prices and check the details. This is also kept in the note.${r.email ? ' The customer gets an email with the order once you approve it.' : ''}</p>`}
     <div class="two">
       <label>Customer<input name="customer" value="${v.customer}" required maxlength="120" autocomplete="off" autofocus></label>
       <label><span>Contact <span class="muted">(optional)</span></span><input name="contact" value="${v.contact}" maxlength="120" placeholder="Phone or Facebook" autocomplete="off"></label>
@@ -751,7 +813,7 @@ async function orderDialog(id) {
     <label><span>Note <span class="muted">(optional)</span></span><textarea name="note" maxlength="1000" rows="2" placeholder="Colour, size or other requests">${v.note}</textarea></label>
     <div class="sum" id="order-sum"></div>
     ${errorBox}
-    <div class="foot"><button type="button" data-close>Cancel</button><button class="primary" type="submit">${o ? 'Save changes' : 'Add order'}</button></div>
+    <div class="foot"><button type="button" data-close>Cancel</button><button class="primary" type="submit">${o ? 'Save changes' : r ? 'Approve and add order' : 'Add order'}</button></div>
   </form>`);
   const form = $('#order-form');
   const f = form.elements;
@@ -820,12 +882,14 @@ async function orderDialog(id) {
         discount: toCents(f.discount.value), paid: toCents(f.paid.value),
         items: lines.map((l) => ({ product_id: l.product_id, name: l.name, qty: Number(l.qty), price: toCents(l.price), cost: toCents(l.cost), from_stock: Boolean(l.from_stock) })),
       };
-      if (o) await api('PUT', `/api/orders/${o.id}`, body); else await api('POST', '/api/orders', body);
+      if (o) await api('PUT', `/api/orders/${o.id}`, body);
+      else if (r) await api('POST', `/api/requests/${r.id}/approve`, body);
+      else await api('POST', '/api/orders', body);
       dialog.close();
       if (!o) openFilter.q = '';
-      if (!o && location.hash === '#orders/closed') location.hash = 'orders'; // show the new order
+      if (!o && ['#orders/closed', '#orders/requests'].includes(location.hash) && !(r && state.requests.length > 1)) location.hash = 'orders'; // show the new order
       else await render();
-      toast(o ? 'Changes saved' : 'Order added');
+      toast(o ? 'Changes saved' : r ? `Order added${r.email ? '. The customer will get an email.' : ''}` : 'Order added');
     });
   });
   drawLines();
@@ -1163,6 +1227,11 @@ async function settingsView() {
 1 custom Name keychain ANA 80</pre>
           <p class="muted">First line: name, phone, pickup or delivery, due date, deposit, and "ordered Dec 10" if it was not today, in any order. Then one item per line: the quantity, then the name and colour as in Inventory. Anything else is added to Inventory: put its price at the end, or set it later in Inventory. Start a line with "custom" for a one-off, like a name keychain. The customer sees these messages too.${!s.messengerConnected && ' MESSENGER.md explains how to connect your Page.'}</p>
         </section>
+        <section class="card form">
+          <h2 style="margin:0">Google order form <span class="tag ${s.formsConnected ? 'ok' : ''}">${s.formsConnected ? 'Connected' : 'Not set up'}</span></h2>
+          <p>Customers send their order with a Google Form. Each one waits under <b>Orders > Requests</b> until you approve it, which adds the order, or reject it. Customers who give an email address are emailed both times, from your Gmail.</p>
+          ${!s.formsConnected && html`<p class="muted">GOOGLE-FORM.md explains how to set it up.</p>`}
+        </section>
         <form class="card form" id="password-form">
           <h2 style="margin:0">Account</h2>
           <p>Signed in as <b>${state.username}</b></p>
@@ -1358,6 +1427,8 @@ const actions = {
   stock: (id) => stockDialog(findProduct(id)),
   print: () => window.print(),
   'new-order': () => orderDialog(),
+  'approve-request': (id) => orderDialog(null, { request: state.requests.find((r) => r.id === id) }),
+  'reject-request': (id) => rejectDialog(state.requests.find((r) => r.id === id)),
   'edit-order': (id) => orderDialog(id),
   'view-order': (id) => orderDetails(id),
   'complete-order': (id) => completeOrderDialog(id),

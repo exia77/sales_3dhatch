@@ -150,13 +150,34 @@ const SCHEMA = `
     );
     CREATE INDEX IF NOT EXISTS chat_messages_psid ON chat_messages (psid, id);
     CREATE TABLE IF NOT EXISTS chat_limits (key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL);
+    -- Order requests sent with the shop's Google Form, waiting for the shop to approve or reject them.
+    -- ref is the form's response id. mailed is the last email the customer was sent: '', received or decided.
+    CREATE TABLE IF NOT EXISTS form_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref TEXT NOT NULL UNIQUE,
+      submitted_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      customer TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      items TEXT NOT NULL,
+      delivery TEXT NOT NULL DEFAULT '',
+      due TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      order_id INTEGER REFERENCES orders(id),
+      decided_at TEXT NOT NULL DEFAULT '',
+      mailed TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS form_requests_status ON form_requests (status);
 `;
 // In an order that keeps every reference valid while copying.
-const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'orders', 'order_items', 'order_events', 'movements'];
+const RECORD_TABLES = ['settings', 'products', 'sales', 'sale_items', 'orders', 'order_items', 'order_events', 'movements', 'form_requests'];
 
 const OPEN = ['new', 'printing', 'ready'];
 const EVENTS = { new: 'Moved to New', printing: 'Printing started', ready: 'Ready', cancelled: 'Cancelled' };
 const CHAT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+const MAX_PENDING_REQUESTS = 300;
 
 // The name copied into orders and sales, so items that differ only in colour can be told apart later.
 const itemName = (p) => (p.color ? `${p.name} (${p.color})` : p.name);
@@ -359,6 +380,27 @@ async function openStore(db, { now = () => new Date() } = {}) {
         discount, paid, total,
       },
     };
+  }
+
+  // Adds an order whose fields were already checked. An order with the same ref is returned instead of added again.
+  async function insertOrder(q, { ref, psid = '', fields, items, event }) {
+    const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
+    if (existing) return order(q, existing.id);
+    fields.ordered ||= localDay(now());
+    const columns = ['ref', 'created_at', 'status', 'psid', ...Object.keys(fields)];
+    const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+      ref, now().toISOString(), 'new', psid, ...Object.values(fields));
+    const added = await addNewProducts(q, items);
+    await saveOrderItems(q, id, items);
+    await logEvent(q, id, event);
+    return { ...(await order(q, id)), added };
+  }
+
+  async function pendingRequest(q, id) {
+    const r = await q.get('SELECT * FROM form_requests WHERE id = ?', id);
+    if (!r) throw new AppError(404, 'That request no longer exists.');
+    if (r.status !== 'pending') throw new AppError(409, `This request was already ${r.status}.`);
+    return r;
   }
 
   // When an item that had no price gets one, open orders that have it at no price get that price too.
@@ -652,18 +694,61 @@ async function openStore(db, { now = () => new Date() } = {}) {
     async createOrder(input, { psid = '', overpaid = false } = {}) {
       const ref = text(input.ref, 'Reference', { max: 500 }) || null; // Messenger's message ids are long
       const { items, fields } = orderFields(input, { overpaid: Boolean(psid) && overpaid, addProducts: Boolean(psid) });
+      return tx((q) => insertOrder(q, { ref, psid, fields, items, event: psid ? 'Made from the Messenger chat' : 'Order created' }));
+    },
+
+    // Order requests from the Google Form. Returns how many were new: the form sends each one again until it is here.
+    async addRequests(list) {
       return tx(async (q) => {
-        const existing = ref && await q.get('SELECT id FROM orders WHERE ref = ?', ref);
-        if (existing) return order(q, existing.id);
-        fields.ordered ||= localDay(now());
-        const columns = ['ref', 'created_at', 'status', 'psid', ...Object.keys(fields)];
-        const { id } = await q.run(`INSERT INTO orders (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
-          ref, now().toISOString(), 'new', psid, ...Object.values(fields));
-        const added = await addNewProducts(q, items);
-        await saveOrderItems(q, id, items);
-        await logEvent(q, id, psid ? 'Made from the Messenger chat' : 'Order created');
-        return { ...(await order(q, id)), added };
+        let added = 0;
+        for (const r of list) {
+          const { pending } = await q.get("SELECT COUNT(*) AS pending FROM form_requests WHERE status = 'pending'");
+          if (pending >= MAX_PENDING_REQUESTS) throw new AppError(429, `There are already ${MAX_PENDING_REQUESTS} requests waiting. Approve or reject some first.`);
+          const { changes } = await q.run(
+            `INSERT INTO form_requests (ref, submitted_at, customer, phone, email, items, delivery, due, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (ref) DO NOTHING`,
+            r.ref, r.submitted_at, r.customer, r.phone, r.email, r.items, r.delivery, r.due, r.note);
+          added += changes;
+        }
+        return added;
       });
+    },
+
+    // Requests waiting for the shop, oldest first. day: the shop's day it was sent, which becomes the order date.
+    requests: async () => (await db.all("SELECT * FROM form_requests WHERE status = 'pending' ORDER BY id"))
+      .map((r) => ({ ...r, day: localDay(new Date(r.submitted_at)) })),
+
+    // Saves the order the shop made from a request. Both happen, or neither.
+    async approveRequest(id, input) {
+      const { items, fields } = orderFields(input);
+      return tx(async (q) => {
+        const r = await pendingRequest(q, id);
+        const o = await insertOrder(q, { ref: `form:${r.ref}`, fields, items, event: 'Approved from the order form' });
+        await q.run("UPDATE form_requests SET status = 'approved', order_id = ?, decided_at = ? WHERE id = ?", o.id, now().toISOString(), id);
+        return o;
+      });
+    },
+
+    // reason: sent to the customer, if they gave an email address.
+    async rejectRequest(id, input) {
+      const reason = text(input.reason, 'Reason', { max: 500 });
+      return tx(async (q) => {
+        await pendingRequest(q, id);
+        await q.run("UPDATE form_requests SET status = 'rejected', reason = ?, decided_at = ? WHERE id = ?", reason, now().toISOString(), id);
+        return {};
+      });
+    },
+
+    // Emails still owed to customers: that their request arrived, or what the shop decided. Oldest first.
+    requestMail: async (limit = 20) => db.all(
+      `SELECT * FROM form_requests WHERE email != '' AND (mailed = '' OR (status != 'pending' AND mailed != 'decided'))
+       ORDER BY id LIMIT ?`, limit),
+
+    // Notes the emails that were sent. A decision sent first means the "received" email is no longer needed.
+    async requestMailed(sent) {
+      for (const { id, kind } of sent) {
+        await db.run("UPDATE form_requests SET mailed = ? WHERE id = ? AND (? = 'decided' OR mailed = '')", kind, id, kind);
+      }
     },
 
     async updateOrder(id, input) {

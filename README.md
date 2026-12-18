@@ -23,6 +23,7 @@ It needs [Node.js](https://nodejs.org) 22.13 or newer. There is nothing else to 
   - **From stock** takes the item out of stock when the order is completed. **Print to order** is for pieces you make for that order, so it needs no stock.
   - **Add custom item** is for one-off jobs that are not in your inventory.
   - A deposit counts in your sales only when the order is completed. To undo a completed order, void its sale.
+  - **Requests**: orders customers send with your Google Form wait here until you approve or reject them. Approving opens the order with their details filled in and what they asked for in the note. You add the items, and the customer is emailed. See [GOOGLE-FORM.md](GOOGLE-FORM.md).
   - **New sale** (the button at the top of this page) is for walk-in customers who buy on the spot. Choose items, add a discount or customer, and complete the sale. Stock goes down automatically and a receipt can be printed. Bulk prices apply by themselves, and the sale shows how many more pieces reach the next one.
   - **Closed orders** lists completed and cancelled orders.
   - **Sales history** lists every sale, from New sale and from completed orders. Search it, reprint receipts, void a sale (this returns its stock) and export to CSV.
@@ -51,7 +52,7 @@ In **Settings**, you can make signing in also need a code from your phone. Save 
 
 See [DEPLOY.md](DEPLOY.md) for Vercel. Do not put the app online any other way without reading it first.
 
-Once it is online, typing an order after #order in a chat on your Facebook Page adds it to the app. See [MESSENGER.md](MESSENGER.md).
+Once it is online, typing an order after #order in a chat on your Facebook Page adds it to the app. See [MESSENGER.md](MESSENGER.md). Customers can also send order requests with a Google Form. See [GOOGLE-FORM.md](GOOGLE-FORM.md).
 
 ## Use it from a phone on the same Wi-Fi
 

@@ -29,7 +29,7 @@ Treat the token like a password. Do not put it in the code, in GitHub or in a ch
 
 3. Deploy.
 
-To add orders from Facebook Messenger chats with #order, three more settings are added later. See [MESSENGER.md](MESSENGER.md).
+To add orders from Facebook Messenger chats with #order, three more settings are added later. See [MESSENGER.md](MESSENGER.md). To take order requests with a Google Form, one more is added later. See [GOOGLE-FORM.md](GOOGLE-FORM.md).
 
 ## 3. Create your login
 
